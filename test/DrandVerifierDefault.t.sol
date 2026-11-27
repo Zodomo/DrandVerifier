@@ -326,14 +326,13 @@ contract DrandVerifierDefaultTest is Test {
         vm.clearMockedCalls();
     }
 
-    function testSafeVerifyRejectsMalformedPointsWithoutExhaustingBatch() public {
+    function testVerifyRevertsAndSafeVerifyRejectsOffCurveUncompressedPoint() public {
         bytes memory malformed = new bytes(192);
         malformed[191] = 0x01; // (x, y) = (0, 1) is not on the curve.
 
-        (bool completed, bytes memory result) =
-            address(this).call{gas: 1_500_000}(abi.encodeCall(this.rejectMalformedBatch, (malformed)));
-        assertTrue(completed, "Malformed proofs exhausted caller gas");
-        assertEq(abi.decode(result, (uint256)), 4);
+        vm.expectRevert(bytes("g2msm failed"));
+        verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed);
+        assertFalse(verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed));
     }
 
     function testVerifyRejectsCompressedSignatureWithSignBitFlipped() public view {
@@ -460,19 +459,22 @@ contract DrandVerifierDefaultTest is Test {
         assertTrue(verifier.verifyAPI(response));
     }
 
-    /// @notice Confirms tampering a live default network signature causes verification failure.
-    function testVerifyRejectsTamperedLatestLiveDefaultRoundViaFFI() public {
-        (
-            uint64 round,
-            bytes memory previousSignature,
-            bytes memory signatureCompressed,
-            bytes memory signatureUncompressed
-        ) = _fetchLatestDefaultRoundFromApi();
+    /// @notice Confirms tampering a live uncompressed default network signature causes verification failure.
+    function testVerifyRejectsTamperedLatestLiveDefaultRoundUncompressedViaFFI() public {
+        (uint64 round, bytes memory previousSignature,, bytes memory signatureUncompressed) =
+            _fetchLatestDefaultRoundFromApi();
         signatureUncompressed[0] = bytes1(uint8(signatureUncompressed[0]) ^ 0x01);
-        signatureCompressed[0] = bytes1(uint8(signatureCompressed[0]) ^ 0x01);
 
         _assertNotVerifiedOrReverted(round, previousSignature, signatureUncompressed);
         assertFalse(verifier.safeVerify(round, previousSignature, signatureUncompressed));
+    }
+
+    /// @notice Confirms tampering a live compressed default network signature causes verification failure.
+    function testVerifyRejectsTamperedLatestLiveDefaultRoundCompressedViaFFI() public {
+        (uint64 round, bytes memory previousSignature, bytes memory signatureCompressed,) =
+            _fetchLatestDefaultRoundFromApi();
+        signatureCompressed[0] = bytes1(uint8(signatureCompressed[0]) ^ 0x01);
+
         _assertNotVerifiedOrReverted(round, previousSignature, signatureCompressed);
         assertFalse(verifier.safeVerify(round, previousSignature, signatureCompressed));
     }
@@ -482,12 +484,6 @@ contract DrandVerifierDefaultTest is Test {
         bytes memory fromContract = verifier.decompressSignature(signatureCompressed);
         bytes memory fromFfi = _decompressG2SignatureViaFFI(signatureCompressed);
         assertEq(fromContract, fromFfi);
-    }
-
-    function rejectMalformedBatch(bytes calldata signature) external view returns (uint256 rejected) {
-        for (uint256 i; i < 4; ++i) {
-            if (!verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, signature)) ++rejected;
-        }
     }
 
     function _fetchLatestDefaultRoundFromApi()

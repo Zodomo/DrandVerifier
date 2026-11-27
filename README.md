@@ -71,7 +71,7 @@ The codebase provides three consumption modes:
 - Message digest: `sha256(uint64(round))`
 - Signature group: **G1**
 - Public key group: **G2**
-- Contract flow: `BLS2.hashToPoint(...)` on G1 + a bounded two-pair BLS12-381 pairing check.
+- Contract flow: `BLS2.hashToPoint(...)` on G1 + `BLS2.verifySingle(...)`
 
 ### Default (`pedersen-bls-chained`)
 
@@ -111,7 +111,7 @@ In this repository, `LibBLS` provides the default network-specific cryptographic
 | Signature bytes accepted | 48 (compressed G1) / 96 (uncompressed G1) | 96 (compressed G2) / 192 (uncompressed G2) |
 | Signature group | G1 | G2 |
 | Public key group | G2 | G1 |
-| Verification backend in this repo | `BLS2` helpers + bounded native pairing | `LibBLS` |
+| Verification backend in this repo | `bls-solidity` (`BLS2`) | `LibBLS` |
 
 ---
 
@@ -130,8 +130,6 @@ For linked Quicknet verification, call `DrandVerifierQuicknetLib.verifyCanonical
 
 `safeVerify` and `verifyAPI` remain oracle entrypoints. The linked library provides verification and JSON decoding separately, malformed inputs can still revert. It does not assume that the consumer exposes a callable `verify` function.
 
-The Quicknet verifier limits its two-pair pairing precompile call to the [EIP-2537 cost](https://eips.ethereum.org/EIPS/eip-2537#gas-schedule) of 102,900 gas. Pairing failure returns `false`, malformed compressed encodings can still revert. This limit covers only the pairing call, not decoding or hash-to-curve.
-
 ### Integrating Default network
 
 1. Fetch `round`, `signature`, and `previous_signature` from the Default chain API.
@@ -143,8 +141,6 @@ The Quicknet verifier limits its two-pair pairing precompile call to the [EIP-25
 7. Use `verifyNormalized(round, previousSignature, sig)` when you need consistent randomness outputs across compressed/uncompressed signature representations.
 
 If `previous_signature` is omitted, malformed, or from the wrong round, verification fails by design.
-
-The Default verifier limits its single-point G2 subgroup precompile call to the [EIP-2537 cost](https://eips.ethereum.org/EIPS/eip-2537#gas-schedule) of 22,500 gas. Failure of this check still reverts through `verify` and returns `false` through `safeVerify`, but the precompile can burn no more than this allowance. This limit covers only that precompile call, callers must still provide enough gas for decoding and verification.
 
 ---
 

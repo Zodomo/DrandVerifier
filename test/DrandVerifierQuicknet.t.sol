@@ -360,14 +360,12 @@ contract DrandVerifierQuicknetTest is Test {
         assertFalse(verifier.safeVerify(ROUND_ONE, malformedCompressed));
     }
 
-    function testSafeVerifyRejectsMalformedPointsWithoutExhaustingBatch() public {
+    function testVerifyAndSafeVerifyRejectOffCurveUncompressedPoint() public view {
         bytes memory malformed = new bytes(96);
         malformed[95] = 0x01; // (x, y) = (0, 1) is not on the curve.
 
-        (bool completed, bytes memory result) =
-            address(this).call{gas: 1_500_000}(abi.encodeCall(this.rejectMalformedBatch, (malformed)));
-        assertTrue(completed, "Malformed proofs exhausted caller gas");
-        assertEq(abi.decode(result, (uint256)), 4);
+        assertFalse(verifier.verify(ROUND_ONE, malformed));
+        assertFalse(verifier.safeVerify(ROUND_ONE, malformed));
     }
 
     function testSafeVerifyReturnsFalseWhenModexpPrecompileCallFails() public {
@@ -457,12 +455,6 @@ contract DrandVerifierQuicknetTest is Test {
         (uint64 round, bytes memory signature) = _fetchLatestDrandRoundFromApi();
         signature[0] = bytes1(uint8(signature[0]) ^ 0x01);
         assertFalse(verifier.verify(round, signature));
-    }
-
-    function rejectMalformedBatch(bytes calldata signature) external view returns (uint256 rejected) {
-        for (uint256 i; i < 4; ++i) {
-            if (!verifier.safeVerify(ROUND_ONE, signature)) ++rejected;
-        }
     }
 
     function _fetchLatestDrandRoundFromApi() internal returns (uint64 round, bytes memory signature) {

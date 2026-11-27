@@ -741,9 +741,8 @@ library LibBLS {
 
         uint256[8] memory out;
         bool ok;
-        // EIP-2537 charges 22,500 gas for one G2 point, errors burn all forwarded gas.
         assembly {
-            ok := staticcall(22500, BLS12_G2MSM, input, 288, out, 256)
+            ok := staticcall(gas(), BLS12_G2MSM, input, 288, out, 256)
         }
         require(ok, "g2msm failed");
         return _isG2InfinityWords(out);
