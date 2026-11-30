@@ -8,6 +8,7 @@ import {LibString} from "../lib/solady/src/utils/LibString.sol";
 import {DrandOracleQuicknet} from "../src/oracles/DrandOracleQuicknet.sol";
 import {BLS2} from "../lib/bls-solidity/src/libraries/BLS2.sol";
 import {DrandVerifierQuicknetLib} from "../src/verifiers/DrandVerifierQuicknetLib.sol";
+import {LibBLS} from "../src/utils/LibBLS.sol";
 
 contract QuicknetLinkedConsumer {
     function verifyNormalized(uint64 round, bytes memory sig) external view returns (bool, bytes32, bytes32) {
@@ -80,6 +81,13 @@ contract DrandVerifierQuicknetTest is Test {
     function testVerifyRejectsInvalidSignatureLength() public view {
         bytes memory invalidLengthSig = hex"1234";
         assertFalse(verifier.verify(ROUND_ONE, invalidLengthSig));
+    }
+
+    function testVerifyAndSafeVerifyRejectInfinityUncompressedSignature() public view {
+        bytes memory infinityUncompressed = new bytes(96);
+
+        assertFalse(verifier.verify(ROUND_ONE, infinityUncompressed));
+        assertFalse(verifier.safeVerify(ROUND_ONE, infinityUncompressed));
     }
 
     function testPublicKeyReturnsExpectedQuicknetCoordinates() public view {
@@ -173,10 +181,10 @@ contract DrandVerifierQuicknetTest is Test {
         assertFalse(verifier.verifyAPI(apiResponse));
     }
 
-    function testVerifyAPIReturnsFalseWhenSignatureHexUsesUppercaseNibbles() public view {
+    function testVerifyAPIAcceptsUppercaseHexNibbles() public view {
         string memory apiResponse =
-            '{"round":20791007,"signature":"Ad2c8bbc37170dbacc5e280a21d4e195cff5f32a19fd6a58633fa4e4670478b5fb39bc13dd8f8c4372c5a76191198ac5"}';
-        assertFalse(verifier.verifyAPI(apiResponse));
+            '{"round":20791007,"signature":"8D2C8BBC37170DBACC5E280A21D4E195CFF5F32A19FD6A58633FA4E4670478B5FB39BC13DD8F8C4372C5A76191198AC5"}';
+        assertTrue(verifier.verifyAPI(apiResponse));
     }
 
     function testVerifyAPIReturnsFalseWhenSignatureHexHasInvalidCharacter() public view {
@@ -313,10 +321,39 @@ contract DrandVerifierQuicknetTest is Test {
         assertEq(decompressed, SIG_ONE_UNCOMPRESSED);
     }
 
-    function testBLS2UnmarshalAndUnmarshalCompressedProduceSameSignaturePoint() public view {
+    function testDecompressSignatureRevertsOnNonCanonicalX() public {
+        vm.expectRevert(bytes("Invalid G1 point: non-canonical x"));
+        verifier.decompressSignature(_compressedSignatureWithXEqualFieldPrime());
+    }
+
+    function testDecompressSignatureRevertsOnOffCurveCompressedPoint() public view {
+        bytes4 errorSelector = bytes4(keccak256("Error(string)"));
+        bytes memory expected = abi.encodeWithSelector(errorSelector, "Invalid G1 point: no square root");
+
+        bool found;
+        for (uint256 x = 0; x < 256 && !found; x++) {
+            bytes memory candidate = new bytes(48);
+            uint128 xHiWithCompressedFlag = 0x80000000000000000000000000000000;
+            assembly {
+                mstore(add(candidate, 0x20), shl(128, xHiWithCompressedFlag))
+                mstore(add(candidate, 0x30), x)
+            }
+
+            (bool success, bytes memory returnData) =
+                address(verifier).staticcall(abi.encodeCall(DrandOracleQuicknet.decompressSignature, (candidate)));
+
+            if (!success && keccak256(returnData) == keccak256(expected)) {
+                found = true;
+            }
+        }
+
+        assertTrue(found, "expected at least one off-curve x to revert");
+    }
+
+    function testUnmarshalAndUnmarshalCompressedProduceSameSignaturePoint() public view {
         bytes memory decompressed = verifier.decompressSignature(SIG_ONE_COMPRESSED);
 
-        BLS2.PointG1 memory pointFromCompressed = BLS2.g1UnmarshalCompressed(SIG_ONE_COMPRESSED);
+        BLS2.PointG1 memory pointFromCompressed = LibBLS._g1UnmarshalCompressed(SIG_ONE_COMPRESSED);
         BLS2.PointG1 memory pointFromUncompressed = BLS2.g1Unmarshal(decompressed);
 
         assertEq(pointFromCompressed.x_hi, pointFromUncompressed.x_hi);
@@ -364,14 +401,18 @@ contract DrandVerifierQuicknetTest is Test {
         bytes memory malformed = new bytes(96);
         malformed[95] = 0x01; // (x, y) = (0, 1) is not on the curve.
 
+        uint256 gasBefore = gasleft();
         assertFalse(verifier.verify(ROUND_ONE, malformed));
+        uint256 gasUsed = gasBefore - gasleft();
+        assertLt(gasUsed, 50_000, "off-curve uncompressed point should reject cheaply before pairing");
+
         assertFalse(verifier.safeVerify(ROUND_ONE, malformed));
     }
 
     function testSafeVerifyReturnsFalseWhenModexpPrecompileCallFails() public {
         vm.mockCallRevert(address(0x05), bytes4(0x00000000), bytes("mocked"));
 
-        vm.expectRevert();
+        vm.expectRevert(bytes("modexp failed"));
         verifier.verify(ROUND_ONE, SIG_ONE_COMPRESSED);
         assertFalse(verifier.safeVerify(ROUND_ONE, SIG_ONE_COMPRESSED));
 
@@ -386,11 +427,21 @@ contract DrandVerifierQuicknetTest is Test {
     }
 
     function testVerifyRejectsCompressedSignatureWithNonCanonicalFieldElement() public view {
+        uint256 gasBefore = gasleft();
+        assertFalse(verifier.safeVerify(ROUND_ONE, _compressedSignatureWithXEqualFieldPrime()));
+        uint256 gasUsed = gasBefore - gasleft();
+        assertLt(gasUsed, 50_000, "non-canonical compressed point should reject cheaply");
+
         _assertNotVerifiedOrReverted(ROUND_ONE, _compressedSignatureWithXEqualFieldPrime());
     }
 
     function testVerifyRejectsUncompressedSignatureWithNonCanonicalFieldElement() public view {
-        _assertNotVerifiedOrReverted(ROUND_ONE, _uncompressedSignatureWithXEqualFieldPrime());
+        uint256 gasBefore = gasleft();
+        assertFalse(verifier.verify(ROUND_ONE, _uncompressedSignatureWithXEqualFieldPrime()));
+        uint256 gasUsed = gasBefore - gasleft();
+        assertLt(gasUsed, 50_000, "non-canonical uncompressed point should reject cheaply");
+
+        assertFalse(verifier.safeVerify(ROUND_ONE, _uncompressedSignatureWithXEqualFieldPrime()));
     }
 
     /// forge-config: default.fuzz.runs = 32
@@ -454,7 +505,8 @@ contract DrandVerifierQuicknetTest is Test {
     function testVerifyRejectsTamperedLatestLiveDrandRoundViaFFI() public {
         (uint64 round, bytes memory signature) = _fetchLatestDrandRoundFromApi();
         signature[0] = bytes1(uint8(signature[0]) ^ 0x01);
-        assertFalse(verifier.verify(round, signature));
+        _assertNotVerifiedOrReverted(round, signature);
+        assertFalse(verifier.safeVerify(round, signature));
     }
 
     function _fetchLatestDrandRoundFromApi() internal returns (uint64 round, bytes memory signature) {

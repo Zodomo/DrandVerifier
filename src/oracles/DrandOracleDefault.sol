@@ -8,13 +8,12 @@ import {DrandVerifierDefault} from "../verifiers/DrandVerifierDefault.sol";
 /// @title DrandOracleDefault
 /// @notice Deployable oracle contract for drand default network verification.
 contract DrandOracleDefault is IDrandOracleDefault {
-    string public constant DST = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_";
-    string public constant DRAND_API_REQUEST =
-        "https://api.drand.sh/v2/chains/8990e7a9aaed2ffed73dbd7092123d6f289930540d7651336225dc172e51b2ce/rounds/";
-    uint64 public constant PERIOD_SECONDS = 30 seconds;
-    uint64 public constant GENESIS_TIMESTAMP = 1595431050;
-    uint256 public constant COMPRESSED_G2_SIG_LENGTH = 96;
-    uint256 public constant UNCOMPRESSED_G2_SIG_LENGTH = 192;
+    string public constant DST = DrandVerifierDefault.DST;
+    string public constant DRAND_API_REQUEST = DrandVerifierDefault.DRAND_API_REQUEST;
+    uint64 public constant PERIOD_SECONDS = DrandVerifierDefault.PERIOD_SECONDS;
+    uint64 public constant GENESIS_TIMESTAMP = DrandVerifierDefault.GENESIS_TIMESTAMP;
+    uint256 public constant COMPRESSED_G2_SIG_LENGTH = DrandVerifierDefault.COMPRESSED_G2_SIG_LENGTH;
+    uint256 public constant UNCOMPRESSED_G2_SIG_LENGTH = DrandVerifierDefault.UNCOMPRESSED_G2_SIG_LENGTH;
 
     function PUBLIC_KEY() public pure override returns (BLS2.PointG1 memory) {
         return DrandVerifierDefault.PUBLIC_KEY();
@@ -68,5 +67,14 @@ contract DrandOracleDefault is IDrandOracleDefault {
         returns (bool, bytes32, bytes32)
     {
         return DrandVerifierDefault.verifyNormalized(round, previousSignature, signature);
+    }
+
+    function verifyCanonical(uint64 round, bytes calldata previousSignature, bytes calldata signature)
+        public
+        view
+        override
+        returns (bool, bytes32, bytes memory)
+    {
+        return DrandVerifierDefault.verifyCanonical(round, previousSignature, signature);
     }
 }

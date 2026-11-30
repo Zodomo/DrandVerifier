@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: VPL
 pragma solidity ^0.8.34;
 
+import {LibBLS} from "../utils/LibBLS.sol";
 import {LibHex} from "../utils/LibHex.sol";
 import {LibString} from "../../lib/solady/src/utils/LibString.sol";
 import {BLS2} from "../../lib/bls-solidity/src/libraries/BLS2.sol";
@@ -64,11 +65,11 @@ library DrandVerifierQuicknet {
 
     /// @notice Decompresses a 48-byte compressed BLS12-381 G1 signature to 96-byte uncompressed form.
     /// @dev Intended for offchain eth_call usage so callers can submit uncompressed signatures to save onchain gas.
-    /// Reverts for invalid compressed encodings.
+    /// Reverts for invalid compressed encodings (flags, infinity, non-canonical x, or off-curve x).
     /// @param compressedSig The compressed signature bytes.
     /// @return The uncompressed signature bytes.
     function decompressSignature(bytes memory compressedSig) internal view returns (bytes memory) {
-        return BLS2.g1Marshal(BLS2.g1UnmarshalCompressed(compressedSig));
+        return LibBLS.decompressG1Signature(compressedSig);
     }
 
     /// @notice Decodes a raw drand quicknet JSON API response.
@@ -97,39 +98,19 @@ library DrandVerifierQuicknet {
     /// @param sig The current round signature bytes in compressed (48) or uncompressed (96) G1 form.
     /// @return True when the signature is valid for the provided round and quicknet public key.
     function verify(uint64 round, bytes memory sig) internal view returns (bool) {
-        BLS2.PointG1 memory signaturePoint;
-        uint256 signatureLength = sig.length;
-
-        if (signatureLength == UNCOMPRESSED_G1_SIG_LENGTH) {
-            signaturePoint = BLS2.g1Unmarshal(sig);
-        } else if (signatureLength == COMPRESSED_G1_SIG_LENGTH) {
-            signaturePoint = BLS2.g1UnmarshalCompressed(sig);
-        } else {
-            return false;
-        }
-
-        return _verifyPoint(round, signaturePoint);
+        return LibBLS.verifyQuicknetSignature(sig, PUBLIC_KEY(), bytes(DST), roundMessageHash(round));
     }
 
     /// @notice Verifies a signature and returns its normalized round hash and canonical 96-byte encoding.
     /// @dev Decodes the signature once. Invalid signatures return `(false, 0, "")`;
     /// malformed compressed encodings can revert.
     function verifyCanonical(uint64 round, bytes memory sig) internal view returns (bool, bytes32, bytes memory) {
-        BLS2.PointG1 memory signaturePoint;
-        uint256 signatureLength = sig.length;
-
-        if (signatureLength == UNCOMPRESSED_G1_SIG_LENGTH) {
-            signaturePoint = BLS2.g1Unmarshal(sig);
-        } else if (signatureLength == COMPRESSED_G1_SIG_LENGTH) {
-            signaturePoint = BLS2.g1UnmarshalCompressed(sig);
-        } else {
-            return (false, bytes32(0), bytes(""));
-        }
-
-        if (!_verifyPoint(round, signaturePoint)) return (false, bytes32(0), bytes(""));
+        (bool verified, BLS2.PointG1 memory signaturePoint) =
+            LibBLS.decodeAndVerifyQuicknetSignature(sig, PUBLIC_KEY(), bytes(DST), roundMessageHash(round));
+        if (!verified) return (false, bytes32(0), bytes(""));
 
         bytes memory canonicalSignature =
-            signatureLength == UNCOMPRESSED_G1_SIG_LENGTH ? sig : BLS2.g1Marshal(signaturePoint);
+            sig.length == UNCOMPRESSED_G1_SIG_LENGTH ? sig : BLS2.g1Marshal(signaturePoint);
         bytes32 normalizedRoundHash = keccak256(abi.encodePacked(canonicalSignature, round));
         return (true, normalizedRoundHash, canonicalSignature);
     }
@@ -148,11 +129,5 @@ library DrandVerifierQuicknet {
     /// @notice Scopes an authenticated normalized round hash to the consuming contract and chain.
     function scopedHash(bytes32 normalized) internal view returns (bytes32) {
         return keccak256(abi.encodePacked(DOMAIN_SEPARATOR, normalized, address(this), block.chainid));
-    }
-
-    function _verifyPoint(uint64 round, BLS2.PointG1 memory signaturePoint) private view returns (bool) {
-        BLS2.PointG1 memory messagePoint = BLS2.hashToPoint(bytes(DST), abi.encodePacked(roundMessageHash(round)));
-        (bool pairingSuccess, bool callSuccess) = BLS2.verifySingle(signaturePoint, PUBLIC_KEY(), messagePoint);
-        return pairingSuccess && callSuccess;
     }
 }

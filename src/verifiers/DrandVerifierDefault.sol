@@ -11,6 +11,8 @@ import {JSONParserLib} from "../../lib/solady/src/utils/JSONParserLib.sol";
 /// @notice Internal verifier library for drand default network (pedersen-bls-chained) BLS12-381 signatures.
 /// @dev drand default network uses signatures on G2, public key on G1, and chained digest:
 ///      sha256(previous_signature || uint64(round) big-endian).
+///      Verification enforces 96-byte compressed `previousSignature` (rounds >= 2; historical round 1
+///      used a 32-byte genesis seed and is intentionally unsupported).
 library DrandVerifierDefault {
     using LibString for uint256;
     using JSONParserLib for *;
@@ -102,14 +104,35 @@ library DrandVerifierDefault {
     }
 
     /// @notice Verifies a drand default network signature for a round and previous signature.
-    /// @param round The drand round number.
-    /// @param previousSig The previous round signature bytes from drand beacon payload.
+    /// @param round The drand round number (rounds >= 2; round 1's 32-byte genesis seed is rejected).
+    /// @param previousSig The 96-byte compressed previous round signature bytes from drand beacon payload.
     /// @param sig The current round signature bytes in compressed (96) or uncompressed (192) G2 form.
     function verify(uint64 round, bytes memory previousSig, bytes memory sig) internal view returns (bool) {
         if (previousSig.length != COMPRESSED_G2_SIG_LENGTH) return false;
 
         bytes32 digest = roundMessageHash(round, previousSig);
         return LibBLS.verifyDefaultSignature(sig, PUBLIC_KEY(), bytes(DST), digest);
+    }
+
+    /// @notice Verifies a signature and returns its normalized round hash and canonical 192-byte encoding.
+    /// @dev Decodes the signature once. Invalid signatures return `(false, 0, "")`;
+    /// malformed compressed encodings can revert.
+    function verifyCanonical(uint64 round, bytes memory previousSig, bytes memory sig)
+        internal
+        view
+        returns (bool, bytes32, bytes memory)
+    {
+        if (previousSig.length != COMPRESSED_G2_SIG_LENGTH) return (false, bytes32(0), bytes(""));
+
+        bytes32 digest = roundMessageHash(round, previousSig);
+        (bool verified, BLS2.PointG2 memory signaturePoint) =
+            LibBLS.decodeAndVerifyDefaultSignature(sig, PUBLIC_KEY(), bytes(DST), digest);
+        if (!verified) return (false, bytes32(0), bytes(""));
+
+        bytes memory canonicalSignature =
+            sig.length == UNCOMPRESSED_G2_SIG_LENGTH ? sig : BLS2.g2Marshal(signaturePoint);
+        bytes32 normalizedRoundHash = keccak256(abi.encodePacked(canonicalSignature, round));
+        return (true, normalizedRoundHash, canonicalSignature);
     }
 
     /// @notice Verifies signature and derives encoding-invariant random outputs.
@@ -121,22 +144,14 @@ library DrandVerifierDefault {
         view
         returns (bool, bytes32, bytes32)
     {
-        uint256 signatureLength = sig.length;
-        if (signatureLength != COMPRESSED_G2_SIG_LENGTH && signatureLength != UNCOMPRESSED_G2_SIG_LENGTH) {
-            return (false, bytes32(0), bytes32(0));
-        }
-
-        bool verified = verify(round, previousSig, sig);
+        (bool verified, bytes32 normalizedRoundHash,) = verifyCanonical(round, previousSig, sig);
         if (!verified) return (false, bytes32(0), bytes32(0));
 
-        BLS2.PointG2 memory signaturePoint = signatureLength == UNCOMPRESSED_G2_SIG_LENGTH
-            ? BLS2.g2Unmarshal(sig)
-            : BLS2.g2Unmarshal(LibBLS.decompressG2Signature(sig));
+        return (true, normalizedRoundHash, scopedHash(normalizedRoundHash));
+    }
 
-        bytes32 normalizedRoundHash = keccak256(abi.encodePacked(BLS2.g2Marshal(signaturePoint), round));
-        bytes32 chainScopedHash =
-            keccak256(abi.encodePacked(DOMAIN_SEPARATOR, normalizedRoundHash, address(this), block.chainid));
-
-        return (true, normalizedRoundHash, chainScopedHash);
+    /// @notice Scopes an authenticated normalized round hash to the consuming contract and chain.
+    function scopedHash(bytes32 normalized) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked(DOMAIN_SEPARATOR, normalized, address(this), block.chainid));
     }
 }

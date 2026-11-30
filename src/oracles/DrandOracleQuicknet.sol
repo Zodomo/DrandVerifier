@@ -8,13 +8,12 @@ import {DrandVerifierQuicknet} from "../verifiers/DrandVerifierQuicknet.sol";
 /// @title DrandOracleQuicknet
 /// @notice Deployable oracle contract for drand quicknet verification.
 contract DrandOracleQuicknet is IDrandOracleQuicknet {
-    string public constant DST = "BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_";
-    string public constant DRAND_API_REQUEST =
-        "https://api.drand.sh/v2/chains/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/rounds/";
-    uint64 public constant PERIOD_SECONDS = 3 seconds;
-    uint64 public constant GENESIS_TIMESTAMP = 1692803367;
-    uint256 public constant COMPRESSED_G1_SIG_LENGTH = 48;
-    uint256 public constant UNCOMPRESSED_G1_SIG_LENGTH = 96;
+    string public constant DST = DrandVerifierQuicknet.DST;
+    string public constant DRAND_API_REQUEST = DrandVerifierQuicknet.DRAND_API_REQUEST;
+    uint64 public constant PERIOD_SECONDS = DrandVerifierQuicknet.PERIOD_SECONDS;
+    uint64 public constant GENESIS_TIMESTAMP = DrandVerifierQuicknet.GENESIS_TIMESTAMP;
+    uint256 public constant COMPRESSED_G1_SIG_LENGTH = DrandVerifierQuicknet.COMPRESSED_G1_SIG_LENGTH;
+    uint256 public constant UNCOMPRESSED_G1_SIG_LENGTH = DrandVerifierQuicknet.UNCOMPRESSED_G1_SIG_LENGTH;
 
     function PUBLIC_KEY() public pure override returns (BLS2.PointG2 memory) {
         return DrandVerifierQuicknet.PUBLIC_KEY();

@@ -5,14 +5,23 @@ import {Test} from "../lib/forge-std/src/Test.sol";
 
 import {BLS2} from "../lib/bls-solidity/src/libraries/BLS2.sol";
 import {DrandOracleDefault} from "../src/oracles/DrandOracleDefault.sol";
+import {DrandOracleQuicknet} from "../src/oracles/DrandOracleQuicknet.sol";
 import {LibBLS} from "../src/utils/LibBLS.sol";
 import {LibBLSHarness} from "../test/utils/LibBLSHarness.sol";
 
 contract LibBLSTest is Test {
     LibBLSHarness internal harness;
     DrandOracleDefault internal verifierDefault;
+    DrandOracleQuicknet internal verifierQuicknet;
 
+    bytes internal constant DST_G1 = bytes("BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_");
     bytes internal constant DST = bytes("BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_NUL_");
+
+    uint64 internal constant QUICKNET_ROUND_ONE = 20791007;
+    bytes internal constant QUICKNET_SIG_ONE_COMPRESSED =
+        hex"8d2c8bbc37170dbacc5e280a21d4e195cff5f32a19fd6a58633fa4e4670478b5fb39bc13dd8f8c4372c5a76191198ac5";
+    bytes internal constant QUICKNET_SIG_ONE_UNCOMPRESSED =
+        hex"0d2c8bbc37170dbacc5e280a21d4e195cff5f32a19fd6a58633fa4e4670478b5fb39bc13dd8f8c4372c5a76191198ac50823ff37364b4060af65c7ec4dde05a428e4a444713680d95c34a4b109f112af1792643c742b75d85940c4bdcfdfbfa1";
 
     uint64 internal constant ROUND_ONE = 5997160;
     bytes internal constant PREV_SIG_ONE_COMPRESSED =
@@ -30,10 +39,25 @@ contract LibBLSTest is Test {
     function setUp() public {
         harness = new LibBLSHarness();
         verifierDefault = new DrandOracleDefault();
+        verifierQuicknet = new DrandOracleQuicknet();
+    }
+
+    function testDecompressG1SignatureMatchesKnownVector() public view {
+        assertEq(harness.decompressG1Signature(QUICKNET_SIG_ONE_COMPRESSED), QUICKNET_SIG_ONE_UNCOMPRESSED);
     }
 
     function testDecompressG2SignatureMatchesKnownVector() public view {
         assertEq(harness.decompressG2Signature(SIG_ONE_COMPRESSED), SIG_ONE_UNCOMPRESSED);
+    }
+
+    function testVerifyQuicknetSignatureKnownVectorsCompressedAndUncompressed() public view {
+        bytes32 digest = verifierQuicknet.roundMessageHash(QUICKNET_ROUND_ONE);
+        BLS2.PointG2 memory pubkey = verifierQuicknet.PUBLIC_KEY();
+
+        assertTrue(harness.verifyQuicknetSignature(QUICKNET_SIG_ONE_UNCOMPRESSED, pubkey, DST_G1, digest));
+        assertTrue(harness.verifyQuicknetSignature(QUICKNET_SIG_ONE_COMPRESSED, pubkey, DST_G1, digest));
+        assertFalse(harness.verifyQuicknetSignature(hex"1234", pubkey, DST_G1, digest));
+        assertFalse(harness.verifyQuicknetSignature(new bytes(96), pubkey, DST_G1, digest));
     }
 
     function testVerifyDefaultSignatureKnownVectorsCompressedAndUncompressed() public view {
@@ -50,16 +74,97 @@ contract LibBLSTest is Test {
         assertFalse(harness.verifyDefaultSignature(hex"", verifierDefault.PUBLIC_KEY(), DST, digest));
     }
 
-    function testVerifyDefaultSignatureRejectsWhenSubgroupCheckReturnsNonInfinity() public {
-        bytes32 digest = verifierDefault.roundMessageHash(ROUND_ONE, PREV_SIG_ONE_COMPRESSED);
-        BLS2.PointG1 memory pubkey = verifierDefault.PUBLIC_KEY();
+    function testG1UnmarshalCompressedRevertsOnInvalidLength() public {
+        vm.expectRevert(bytes("Invalid G1 bytes length"));
+        harness.g1UnmarshalCompressed(hex"1234");
+    }
 
-        bytes memory nonInfinity = new bytes(256);
-        nonInfinity[31] = 0x01;
+    function testG1UnmarshalCompressedRevertsWhenCompressedFlagMissing() public {
+        bytes memory malformed = bytes(QUICKNET_SIG_ONE_COMPRESSED);
+        malformed[0] = bytes1(uint8(malformed[0]) & 0x7f);
 
-        vm.mockCall(address(0x0e), bytes4(0x00000000), nonInfinity);
-        assertFalse(harness.verifyDefaultSignature(SIG_ONE_COMPRESSED, pubkey, DST, digest));
-        vm.clearMockedCalls();
+        vm.expectRevert(bytes("Invalid G1 point: not compressed"));
+        harness.g1UnmarshalCompressed(malformed);
+    }
+
+    function testG1UnmarshalCompressedRevertsOnInfinityFlag() public {
+        bytes memory malformed = bytes(QUICKNET_SIG_ONE_COMPRESSED);
+        malformed[0] = bytes1(uint8(malformed[0]) | 0x40);
+
+        vm.expectRevert(bytes("unsupported: point at infinity"));
+        harness.g1UnmarshalCompressed(malformed);
+    }
+
+    function testG1UnmarshalCompressedRevertsOnNonCanonicalX() public {
+        bytes memory malformed = _compressedG1WithXEqualFieldPrime();
+
+        vm.expectRevert(bytes("Invalid G1 point: non-canonical x"));
+        harness.g1UnmarshalCompressed(malformed);
+    }
+
+    function testG1UnmarshalCompressedSignBitControlsYChoice() public view {
+        BLS2.PointG1 memory p = harness.g1UnmarshalCompressed(QUICKNET_SIG_ONE_COMPRESSED);
+
+        bytes memory flipped = bytes(QUICKNET_SIG_ONE_COMPRESSED);
+        flipped[0] = bytes1(uint8(flipped[0]) ^ 0x20);
+        BLS2.PointG1 memory q = harness.g1UnmarshalCompressed(flipped);
+
+        assertEq(p.x_hi, q.x_hi);
+        assertEq(p.x_lo, q.x_lo);
+
+        (uint128 nyHi, uint256 nyLo) = harness.fpNeg(p.y_hi, p.y_lo);
+        assertEq(q.y_hi, nyHi);
+        assertEq(q.y_lo, nyLo);
+    }
+
+    function testG1UnmarshalCompressedRevertsOnNoSquareRoot() public view {
+        bytes4 errorSelector = bytes4(keccak256("Error(string)"));
+        bytes memory expected = abi.encodeWithSelector(errorSelector, "Invalid G1 point: no square root");
+
+        bool found;
+        for (uint256 x = 0; x < 256 && !found; x++) {
+            bytes memory candidate = new bytes(48);
+            uint128 xHiWithCompressedFlag = 0x80000000000000000000000000000000;
+            assembly {
+                mstore(add(candidate, 0x20), shl(128, xHiWithCompressedFlag))
+                mstore(add(candidate, 0x30), x)
+            }
+
+            (bool success, bytes memory returnData) =
+                address(harness).staticcall(abi.encodeCall(LibBLSHarness.g1UnmarshalCompressed, (candidate)));
+
+            if (!success && keccak256(returnData) == keccak256(expected)) {
+                found = true;
+            }
+        }
+
+        assertTrue(found, "expected at least one x yielding no square root revert");
+    }
+
+    function testIsCanonicalAndOnCurveG1AndG2() public view {
+        BLS2.PointG1 memory validG1 = BLS2.g1Unmarshal(QUICKNET_SIG_ONE_UNCOMPRESSED);
+        assertTrue(harness.isCanonicalAndOnCurveG1(validG1));
+        assertFalse(harness.isG1Infinity(validG1));
+        assertTrue(harness.isG1Infinity(BLS2.PointG1(0, 0, 0, 0)));
+
+        BLS2.PointG1 memory nonCanonicalG1 = BLS2.PointG1(P_HI, P_LO, validG1.y_hi, validG1.y_lo);
+        assertFalse(harness.isCanonicalAndOnCurveG1(nonCanonicalG1));
+
+        BLS2.PointG1 memory offCurveG1 = BLS2.PointG1(0, 0, 0, 1);
+        assertFalse(harness.isCanonicalAndOnCurveG1(offCurveG1));
+
+        BLS2.PointG2 memory validG2 = BLS2.g2Unmarshal(SIG_ONE_UNCOMPRESSED);
+        assertTrue(harness.isCanonicalAndOnCurveG2(validG2));
+        assertFalse(harness.isG2Infinity(validG2));
+        assertTrue(harness.isG2Infinity(BLS2.PointG2(0, 0, 0, 0, 0, 0, 0, 0)));
+
+        BLS2.PointG2 memory nonCanonicalG2 = validG2;
+        nonCanonicalG2.y0_hi = P_HI;
+        nonCanonicalG2.y0_lo = P_LO;
+        assertFalse(harness.isCanonicalAndOnCurveG2(nonCanonicalG2));
+
+        BLS2.PointG2 memory offCurveG2 = BLS2.PointG2(0, 0, 0, 0, 0, 0, 0, 1);
+        assertFalse(harness.isCanonicalAndOnCurveG2(offCurveG2));
     }
 
     function testG2UnmarshalCompressedRevertsOnInvalidLength() public {
@@ -283,11 +388,15 @@ contract LibBLSTest is Test {
         assertEq(oneLo, 1);
     }
 
-    function testFpMulSquareModExp() public view {
+    function testFpMulSquareCubeModExp() public view {
         (uint128 sqHi, uint256 sqLo) = harness.fpSquare(0, 7);
         (uint128 mulHi, uint256 mulLo) = harness.fpMul(0, 7, 0, 7);
         assertEq(sqHi, mulHi);
         assertEq(sqLo, mulLo);
+
+        (uint128 cubeHi, uint256 cubeLo) = harness.fpCube(0, 7);
+        assertEq(cubeHi, 0);
+        assertEq(cubeLo, 343);
 
         (uint128 oneHi, uint256 oneLo) = harness.fpModExp(0, 9, 0, 0);
         assertEq(oneHi, 0);
@@ -363,8 +472,13 @@ contract LibBLSTest is Test {
         assertEq(add.c0_lo, 10);
 
         LibBLS.Fp2 memory mul = harness.fp2Mul(a, b);
-        bool eq = harness.fp2Eq(mul, harness.fp2Const(0, 29, 0, 11));
-        assertTrue(eq);
+        assertTrue(harness.fp2Eq(mul, harness.fp2Const(0, 29, 0, 11)));
+
+        LibBLS.Fp2 memory sq = harness.fp2Square(a);
+        assertTrue(harness.fp2Eq(sq, harness.fp2Mul(a, a)));
+
+        LibBLS.Fp2 memory cube = harness.fp2Cube(a);
+        assertTrue(harness.fp2Eq(cube, harness.fp2Mul(sq, a)));
     }
 
     function testPointG2ToPairingWordsMapping() public view {
@@ -381,31 +495,79 @@ contract LibBLSTest is Test {
         assertEq(words[7], p.y1_lo);
     }
 
-    function testHashToPointG2PartsDeterministicAndMessageSensitive() public view {
-        bytes32 digest = verifierDefault.roundMessageHash(ROUND_ONE, PREV_SIG_ONE_COMPRESSED);
-        (uint256[8] memory a0, uint256[8] memory a1) = harness.hashToPointG2Parts(DST, abi.encodePacked(digest));
-        (uint256[8] memory b0, uint256[8] memory b1) = harness.hashToPointG2Parts(DST, abi.encodePacked(digest));
+    function testHashToPointG1DeterministicAndMessageSensitive() public view {
+        bytes32 digest = verifierQuicknet.roundMessageHash(QUICKNET_ROUND_ONE);
+        BLS2.PointG1 memory a = harness.hashToPointG1(DST_G1, abi.encodePacked(digest));
+        BLS2.PointG1 memory b = harness.hashToPointG1(DST_G1, abi.encodePacked(digest));
 
-        assertEq(keccak256(abi.encode(a0)), keccak256(abi.encode(b0)));
-        assertEq(keccak256(abi.encode(a1)), keccak256(abi.encode(b1)));
+        assertEq(keccak256(abi.encode(a)), keccak256(abi.encode(b)));
 
-        (uint256[8] memory c0, uint256[8] memory c1) =
-            harness.hashToPointG2Parts(DST, abi.encodePacked(bytes32(uint256(digest) ^ 1)));
-        assertTrue(keccak256(abi.encode(a0, a1)) != keccak256(abi.encode(c0, c1)));
+        BLS2.PointG1 memory c = harness.hashToPointG1(DST_G1, abi.encodePacked(bytes32(uint256(digest) ^ 1)));
+        assertTrue(keccak256(abi.encode(a)) != keccak256(abi.encode(c)));
     }
 
-    function testHashToPointG2PartsCanRevertAtP0WithTightGasBudget() public {
-        bytes memory data =
-            abi.encodeCall(LibBLSHarness.hashToPointG2Parts, (DST, abi.encodePacked(bytes32(uint256(1)))));
+    function testHashToPointG2DeterministicAndMessageSensitive() public view {
+        bytes32 digest = verifierDefault.roundMessageHash(ROUND_ONE, PREV_SIG_ONE_COMPRESSED);
+        uint256[8] memory a = harness.hashToPointG2(DST, abi.encodePacked(digest));
+        uint256[8] memory b = harness.hashToPointG2(DST, abi.encodePacked(digest));
+
+        assertEq(keccak256(abi.encode(a)), keccak256(abi.encode(b)));
+
+        uint256[8] memory c = harness.hashToPointG2(DST, abi.encodePacked(bytes32(uint256(digest) ^ 1)));
+        assertTrue(keccak256(abi.encode(a)) != keccak256(abi.encode(c)));
+    }
+
+    function testHashToPointG1AndG2RevertOnPrecompileFailureOrEmptyReturnData() public {
+        bytes memory msgBytes = abi.encodePacked(bytes32(uint256(1)));
+
+        vm.mockCall(address(0x10), bytes4(0x00000000), bytes(""));
+        vm.expectRevert(bytes("map_fp_to_g1 p0 failed"));
+        harness.hashToPointG1(DST_G1, msgBytes);
+        vm.clearMockedCalls();
+
+        vm.mockCall(address(0x0b), bytes4(0x00000000), bytes(""));
+        vm.expectRevert(bytes("g1add failed"));
+        harness.hashToPointG1(DST_G1, msgBytes);
+        vm.clearMockedCalls();
+
+        vm.mockCall(address(0x11), bytes4(0x00000000), bytes(""));
+        vm.expectRevert(bytes("map_fp2_to_g2 p0 failed"));
+        harness.hashToPointG2(DST, msgBytes);
+        vm.clearMockedCalls();
+
+        vm.mockCall(address(0x0d), bytes4(0x00000000), bytes(""));
+        vm.expectRevert(bytes("g2add failed"));
+        harness.hashToPointG2(DST, msgBytes);
+        vm.clearMockedCalls();
+    }
+
+    function testHashToPointG2CanRevertAtP0WithTightGasBudget() public {
+        bytes memory data = abi.encodeCall(LibBLSHarness.hashToPointG2, (DST, abi.encodePacked(bytes32(uint256(1)))));
         bool found = _findReasonWithGasSweep(data, "map_fp2_to_g2 p0 failed", 10_000, 600_000, 2_000);
         assertTrue(found, "no gas budget hit map_fp2_to_g2 p0 failed");
     }
 
-    function testHashToPointG2PartsCanRevertAtP1WithTightGasBudget() public {
-        bytes memory data =
-            abi.encodeCall(LibBLSHarness.hashToPointG2Parts, (DST, abi.encodePacked(bytes32(uint256(1)))));
+    function testHashToPointG2CanRevertAtP1WithTightGasBudget() public {
+        bytes memory data = abi.encodeCall(LibBLSHarness.hashToPointG2, (DST, abi.encodePacked(bytes32(uint256(1)))));
         bool found = _findReasonWithGasSweep(data, "map_fp2_to_g2 p1 failed", 10_000, 1_500_000, 2_000);
         assertTrue(found, "no gas budget hit map_fp2_to_g2 p1 failed");
+    }
+
+    function testVerifySingleG1AcceptsKnownVectorAndRejectsEmptyReturnData() public {
+        BLS2.PointG1 memory sigPoint = BLS2.g1Unmarshal(QUICKNET_SIG_ONE_UNCOMPRESSED);
+        bytes32 digest = verifierQuicknet.roundMessageHash(QUICKNET_ROUND_ONE);
+        BLS2.PointG1 memory msgPoint = harness.hashToPointG1(DST_G1, abi.encodePacked(digest));
+
+        (bool pairingSuccess, bool callSuccess) =
+            harness.verifySingleG1(sigPoint, verifierQuicknet.PUBLIC_KEY(), msgPoint);
+        assertTrue(callSuccess);
+        assertTrue(pairingSuccess);
+
+        vm.mockCall(address(0x0f), bytes4(0x00000000), bytes(""));
+        (pairingSuccess, callSuccess) = harness.verifySingleG1(sigPoint, verifierQuicknet.PUBLIC_KEY(), msgPoint);
+        assertFalse(callSuccess);
+        assertFalse(pairingSuccess);
+        vm.clearMockedCalls();
     }
 
     function testVerifySingleG2AcceptsKnownVectorAndRejectsTamperedSignature() public view {
@@ -413,15 +575,15 @@ contract LibBLSTest is Test {
         uint256[8] memory sigWords = harness.pointG2ToPairingWords(sigPoint);
 
         bytes32 digest = verifierDefault.roundMessageHash(ROUND_ONE, PREV_SIG_ONE_COMPRESSED);
-        (uint256[8] memory msg0, uint256[8] memory msg1) = harness.hashToPointG2Parts(DST, abi.encodePacked(digest));
+        uint256[8] memory msgWords = harness.hashToPointG2(DST, abi.encodePacked(digest));
 
         (bool pairingSuccess, bool callSuccess) =
-            harness.verifySingleG2(sigWords, verifierDefault.PUBLIC_KEY(), msg0, msg1);
+            harness.verifySingleG2(sigWords, verifierDefault.PUBLIC_KEY(), msgWords);
         assertTrue(callSuccess);
         assertTrue(pairingSuccess);
 
         sigWords[0] ^= 1;
-        (pairingSuccess, callSuccess) = harness.verifySingleG2(sigWords, verifierDefault.PUBLIC_KEY(), msg0, msg1);
+        (pairingSuccess, callSuccess) = harness.verifySingleG2(sigWords, verifierDefault.PUBLIC_KEY(), msgWords);
         if (callSuccess) {
             assertFalse(pairingSuccess);
         }
@@ -444,6 +606,15 @@ contract LibBLSTest is Test {
         assertEq(beforeLo, afterLo);
     }
 
+    function testModPInPlaceRevertsOutOfBounds() public {
+        bytes memory input = new bytes(64);
+        vm.expectRevert(bytes("modp out of bounds"));
+        harness.modPInPlace(input, 1);
+
+        vm.expectRevert(bytes("modp out of bounds"));
+        harness.modPInPlace(new bytes(63), 0);
+    }
+
     function testModPInPlaceRevertsWhenModexpCallFails() public {
         vm.mockCallRevert(address(0x05), bytes4(0x00000000), bytes("mocked"));
 
@@ -463,17 +634,37 @@ contract LibBLSTest is Test {
         assertEq(keccak256(outA), keccak256(outB));
         assertTrue(keccak256(outA) != keccak256(outC));
 
+        vm.expectRevert(bytes("dst empty"));
+        harness.expandMsg(bytes(""), hex"00", 32);
+
         bytes memory longDst = new bytes(256);
         vm.expectRevert(bytes("dst too long"));
         harness.expandMsg(longDst, hex"00", 32);
+
+        vm.expectRevert(bytes("invalid expand length"));
+        harness.expandMsg(DST, hex"00", 0);
+
+        vm.expectRevert(bytes("invalid expand length"));
+        harness.expandMsg(DST, hex"00", 8161);
     }
 
-    function testFpModExpRevertsWhenModexpCallFails() public {
+    function testFpModExpRevertsWhenModexpCallFailsOrReturnsEmpty() public {
         vm.mockCallRevert(address(0x05), bytes4(0x00000000), bytes("mocked"));
 
         vm.expectRevert(bytes("modexp failed"));
         harness.fpModExp(0, 9, 0, 1);
 
+        vm.expectRevert(bytes("modexp failed"));
+        harness.fpModExp(0, 9, 1, 1);
+
+        vm.expectRevert(bytes("modexp failed"));
+        harness.fpSquare(0, 9);
+
+        vm.clearMockedCalls();
+
+        vm.mockCall(address(0x05), bytes4(0x00000000), bytes(""));
+        vm.expectRevert(bytes("modexp failed"));
+        harness.fpModExp(0, 9, 0, 1);
         vm.clearMockedCalls();
     }
 
@@ -520,6 +711,16 @@ contract LibBLSTest is Test {
 
         if (success) {
             assertFalse(abi.decode(returnData, (bool)));
+        }
+    }
+
+    function _compressedG1WithXEqualFieldPrime() internal pure returns (bytes memory signature) {
+        signature = new bytes(48);
+        uint128 xHiWithCompressedFlag = P_HI | 0x80000000000000000000000000000000;
+
+        assembly {
+            mstore(add(signature, 0x20), shl(128, xHiWithCompressedFlag))
+            mstore(add(signature, 0x30), P_LO)
         }
     }
 

@@ -5,8 +5,21 @@ import {BLS2} from "../../lib/bls-solidity/src/libraries/BLS2.sol";
 import {LibBLS} from "../../src/utils/LibBLS.sol";
 
 contract LibBLSHarness {
+    function decompressG1Signature(bytes calldata compressedSig) external view returns (bytes memory) {
+        return LibBLS.decompressG1Signature(compressedSig);
+    }
+
     function decompressG2Signature(bytes calldata compressedSig) external view returns (bytes memory) {
         return LibBLS.decompressG2Signature(compressedSig);
+    }
+
+    function verifyQuicknetSignature(
+        bytes calldata signature,
+        BLS2.PointG2 calldata pubkey,
+        bytes calldata dst,
+        bytes32 digest
+    ) external view returns (bool) {
+        return LibBLS.verifyQuicknetSignature(signature, pubkey, dst, digest);
     }
 
     function verifyDefaultSignature(
@@ -18,8 +31,28 @@ contract LibBLSHarness {
         return LibBLS.verifyDefaultSignature(signature, pubkey, dst, digest);
     }
 
+    function g1UnmarshalCompressed(bytes calldata sig) external view returns (BLS2.PointG1 memory) {
+        return LibBLS._g1UnmarshalCompressed(sig);
+    }
+
     function g2UnmarshalCompressed(bytes calldata sig) external view returns (BLS2.PointG2 memory) {
         return LibBLS._g2UnmarshalCompressed(sig);
+    }
+
+    function isCanonicalAndOnCurveG1(BLS2.PointG1 calldata point) external view returns (bool) {
+        return LibBLS._isCanonicalAndOnCurveG1(point);
+    }
+
+    function isCanonicalAndOnCurveG2(BLS2.PointG2 calldata point) external view returns (bool) {
+        return LibBLS._isCanonicalAndOnCurveG2(point);
+    }
+
+    function isG1Infinity(BLS2.PointG1 calldata point) external pure returns (bool) {
+        return LibBLS._isG1Infinity(point);
+    }
+
+    function isG2Infinity(BLS2.PointG2 calldata point) external pure returns (bool) {
+        return LibBLS._isG2Infinity(point);
     }
 
     function fp2Sqrt(uint128 c1Hi, uint256 c1Lo, uint128 c0Hi, uint256 c0Lo)
@@ -104,6 +137,10 @@ contract LibBLSHarness {
         return LibBLS._fpSquare(aHi, aLo);
     }
 
+    function fpCube(uint128 aHi, uint256 aLo) external view returns (uint128 outHi, uint256 outLo) {
+        return LibBLS._fpCube(aHi, aLo);
+    }
+
     function fpModExp(uint128 baseHi, uint256 baseLo, uint128 expHi, uint256 expLo)
         external
         view
@@ -180,6 +217,14 @@ contract LibBLSHarness {
         return LibBLS._fp2Mul(a, b);
     }
 
+    function fp2Square(LibBLS.Fp2 calldata a) external view returns (LibBLS.Fp2 memory out) {
+        return LibBLS._fp2Square(a);
+    }
+
+    function fp2Cube(LibBLS.Fp2 calldata a) external view returns (LibBLS.Fp2 memory out) {
+        return LibBLS._fp2Cube(a);
+    }
+
     function fp2Add(LibBLS.Fp2 calldata a, LibBLS.Fp2 calldata b) external pure returns (LibBLS.Fp2 memory out) {
         return LibBLS._fp2Add(a, b);
     }
@@ -196,21 +241,28 @@ contract LibBLSHarness {
         return LibBLS._fp2Const(c1Hi, c1Lo, c0Hi, c0Lo);
     }
 
-    function verifySingleG2(
-        uint256[8] calldata signature,
-        BLS2.PointG1 calldata pubkey,
-        uint256[8] calldata messagePart0,
-        uint256[8] calldata messagePart1
+    function verifySingleG1(
+        BLS2.PointG1 calldata signature,
+        BLS2.PointG2 calldata pubkey,
+        BLS2.PointG1 calldata message
     ) external view returns (bool pairingSuccess, bool callSuccess) {
-        return LibBLS._verifySingleG2(signature, pubkey, messagePart0, messagePart1);
+        return LibBLS._verifySingleG1(signature, pubkey, message);
     }
 
-    function hashToPointG2Parts(bytes calldata dst, bytes calldata message)
+    function verifySingleG2(uint256[8] calldata signature, BLS2.PointG1 calldata pubkey, uint256[8] calldata message)
         external
         view
-        returns (uint256[8] memory out0, uint256[8] memory out1)
+        returns (bool pairingSuccess, bool callSuccess)
     {
-        return LibBLS._hashToPointG2Parts(dst, message);
+        return LibBLS._verifySingleG2(signature, pubkey, message);
+    }
+
+    function hashToPointG1(bytes calldata dst, bytes calldata message) external view returns (BLS2.PointG1 memory out) {
+        return LibBLS._hashToPointG1(dst, message);
+    }
+
+    function hashToPointG2(bytes calldata dst, bytes calldata message) external view returns (uint256[8] memory out) {
+        return LibBLS._hashToPointG2(dst, message);
     }
 
     function pointG2ToPairingWords(BLS2.PointG2 calldata point) external pure returns (uint256[8] memory out) {

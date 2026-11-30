@@ -6,8 +6,30 @@ import {JSONParserLib} from "../lib/solady/src/utils/JSONParserLib.sol";
 import {LibString} from "../lib/solady/src/utils/LibString.sol";
 
 import {DrandOracleDefault} from "../src/oracles/DrandOracleDefault.sol";
-import {DrandVerifierDefault} from "../src/verifiers/DrandVerifierDefault.sol";
+import {DrandVerifierDefaultLib} from "../src/verifiers/DrandVerifierDefaultLib.sol";
 import {BLS2} from "../lib/bls-solidity/src/libraries/BLS2.sol";
+
+contract DefaultLinkedConsumer {
+    function verifyNormalized(uint64 round, bytes memory previousSig, bytes memory sig)
+        external
+        view
+        returns (bool, bytes32, bytes32)
+    {
+        return DrandVerifierDefaultLib.verifyNormalized(round, previousSig, sig);
+    }
+
+    function verifyCanonical(uint64 round, bytes memory previousSig, bytes memory sig)
+        external
+        view
+        returns (bool, bytes32, bytes memory)
+    {
+        return DrandVerifierDefaultLib.verifyCanonical(round, previousSig, sig);
+    }
+
+    function scopedHash(bytes32 normalized) external view returns (bytes32) {
+        return DrandVerifierDefaultLib.scopedHash(normalized);
+    }
+}
 
 /// @notice Foundry tests for drand default network signature verification.
 contract DrandVerifierDefaultTest is Test {
@@ -155,7 +177,7 @@ contract DrandVerifierDefaultTest is Test {
     }
 
     function testDecodeAPIResponsePreservesMaximumUint64Round() public pure {
-        (bool decoded, uint64 round,,) = DrandVerifierDefault.decodeAPIResponse(
+        (bool decoded, uint64 round,,) = DrandVerifierDefaultLib.decodeAPIResponse(
             '{"round":18446744073709551615,"previous_signature":"00","signature":"00"}'
         );
         assertTrue(decoded);
@@ -163,7 +185,7 @@ contract DrandVerifierDefaultTest is Test {
     }
 
     function testDecodeAPIResponseRejectsRoundAboveUint64Maximum() public pure {
-        (bool decoded, uint64 round, bytes memory previousSignature, bytes memory signature) = DrandVerifierDefault.decodeAPIResponse(
+        (bool decoded, uint64 round, bytes memory previousSignature, bytes memory signature) = DrandVerifierDefaultLib.decodeAPIResponse(
             '{"round":18446744073709551616,"previous_signature":"00","signature":"00"}'
         );
         assertFalse(decoded);
@@ -202,10 +224,10 @@ contract DrandVerifierDefaultTest is Test {
         assertFalse(verifier.verifyAPI(apiResponse));
     }
 
-    function testVerifyAPIReturnsFalseWhenPreviousSignatureHexUsesUppercaseNibbles() public view {
+    function testVerifyAPIAcceptsUppercaseHexNibbles() public view {
         string memory apiResponse =
-            '{"round":5997160,"previous_signature":"Ae7aa8858ef2bea93d8ef4070dfe61b812a1f627723774f5516caf2f281039b21f315dedcb949a16ccf02476fc7c0ce909f4d37fbc46736c5ad5c9c2594fa92569ed0b86c9d131e4857f65294b1a7497d00a51eda1f0e83297c162ce642f7409","signature":"a10b5b313e7b86a17a7007cb20efd71859f9013dca2103e577e6592f44a2ef99e5911a55c81451713177744273f8ad170b5362d3dc75a50aaf7d93215e370cdf875da83f5aedaf9c2dc0a9492672f7865314df86999deb706ce08a0c5bd63598"}';
-        assertFalse(verifier.verifyAPI(apiResponse));
+            '{"round":5997160,"previous_signature":"8E7AA8858EF2BEA93D8EF4070DFE61B812A1F627723774F5516CAF2F281039B21F315DEDCB949A16CCF02476FC7C0CE909F4D37FBC46736C5AD5C9C2594FA92569ED0B86C9D131E4857F65294B1A7497D00A51EDA1F0E83297C162CE642F7409","signature":"A10B5B313E7B86A17A7007CB20EFD71859F9013DCA2103E577E6592F44A2EF99E5911A55C81451713177744273F8AD170B5362D3DC75A50AAF7D93215E370CDF875DA83F5AEDAF9C2DC0A9492672F7865314DF86999DEB706CE08A0C5BD63598"}';
+        assertTrue(verifier.verifyAPI(apiResponse));
     }
 
     function testVerifyAPIReturnsFalseWhenPreviousSignatureHexHasInvalidCharacter() public view {
@@ -244,6 +266,87 @@ contract DrandVerifierDefaultTest is Test {
 
         assertEq(compressedNormalized, expectedNormalized);
         assertEq(compressedChainScoped, expectedChainScoped);
+    }
+
+    function testLinkedVerificationScopesHashesToEachConsumer() public {
+        DefaultLinkedConsumer first = new DefaultLinkedConsumer();
+        DefaultLinkedConsumer second = new DefaultLinkedConsumer();
+        (bool firstVerified, bytes32 firstNormalized, bytes32 firstScoped) =
+            first.verifyNormalized(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_COMPRESSED);
+        (bool secondVerified, bytes32 secondNormalized, bytes32 secondScoped) =
+            second.verifyNormalized(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_UNCOMPRESSED);
+
+        assertTrue(firstVerified);
+        assertTrue(secondVerified);
+        assertEq(firstNormalized, keccak256(abi.encodePacked(SIG_ONE_UNCOMPRESSED, ROUND_ONE)));
+        assertEq(secondNormalized, firstNormalized);
+        assertNotEq(firstScoped, secondScoped);
+        assertEq(
+            firstScoped, keccak256(abi.encodePacked(DOMAIN_SEPARATOR, firstNormalized, address(first), block.chainid))
+        );
+        assertEq(
+            secondScoped,
+            keccak256(abi.encodePacked(DOMAIN_SEPARATOR, secondNormalized, address(second), block.chainid))
+        );
+        assertEq(first.scopedHash(firstNormalized), firstScoped);
+        assertEq(second.scopedHash(secondNormalized), secondScoped);
+
+        {
+            (bool verified, bytes32 normalized, bytes memory canonical) =
+                first.verifyCanonical(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_COMPRESSED);
+            assertTrue(verified);
+            assertEq(normalized, firstNormalized);
+            assertEq(canonical, SIG_ONE_UNCOMPRESSED);
+        }
+        {
+            (bool verified, bytes32 normalized, bytes memory canonical) =
+                second.verifyCanonical(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_UNCOMPRESSED);
+            assertTrue(verified);
+            assertEq(normalized, secondNormalized);
+            assertEq(canonical, SIG_ONE_UNCOMPRESSED);
+        }
+    }
+
+    function testVerifyCanonicalReturnsAuthenticatedBytesAcrossSignatureEncodings() public view {
+        (bool compressedVerified, bytes32 compressedNormalized, bytes memory compressedCanonical) =
+            verifier.verifyCanonical(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_COMPRESSED);
+        (bool uncompressedVerified, bytes32 uncompressedNormalized, bytes memory uncompressedCanonical) =
+            verifier.verifyCanonical(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_UNCOMPRESSED);
+
+        bytes32 expectedNormalized = keccak256(abi.encodePacked(SIG_ONE_UNCOMPRESSED, ROUND_ONE));
+        assertTrue(compressedVerified);
+        assertTrue(uncompressedVerified);
+        assertEq(compressedCanonical, SIG_ONE_UNCOMPRESSED);
+        assertEq(uncompressedCanonical, SIG_ONE_UNCOMPRESSED);
+        assertEq(compressedNormalized, expectedNormalized);
+        assertEq(uncompressedNormalized, expectedNormalized);
+    }
+
+    function testVerifyCanonicalRejectsUnverifiedOrMalformedSignatures() public {
+        (bool verified, bytes32 normalizedHash, bytes memory canonicalSignature) =
+            verifier.verifyCanonical(ROUND_ONE + 1, PREV_SIG_ONE_COMPRESSED, SIG_ONE_COMPRESSED);
+        assertFalse(verified);
+        assertEq(normalizedHash, bytes32(0));
+        assertEq(canonicalSignature, bytes(""));
+
+        (verified, normalizedHash, canonicalSignature) =
+            verifier.verifyCanonical(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, hex"1234");
+        assertFalse(verified);
+        assertEq(normalizedHash, bytes32(0));
+        assertEq(canonicalSignature, bytes(""));
+
+        (verified, normalizedHash, canonicalSignature) =
+            verifier.verifyCanonical(ROUND_ONE, hex"1234", SIG_ONE_COMPRESSED);
+        assertFalse(verified);
+        assertEq(normalizedHash, bytes32(0));
+        assertEq(canonicalSignature, bytes(""));
+
+        bytes memory malformed = bytes(SIG_ONE_COMPRESSED);
+        malformed[0] = bytes1(uint8(malformed[0]) & 0x7f);
+        vm.expectRevert(bytes("Invalid G2 point: not compressed"));
+        verifier.verifyCanonical(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed);
+        vm.expectRevert(bytes("Invalid G2 point: not compressed"));
+        verifier.verifyNormalized(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed);
     }
 
     function testVerifyNormalizedReturnsZeroHashesWhenVerificationFails() public view {
@@ -316,22 +419,25 @@ contract DrandVerifierDefaultTest is Test {
         assertFalse(verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, infinityUncompressed));
     }
 
-    function testSafeVerifyReturnsFalseWhenG2MsmPrecompileCallFails() public {
-        vm.mockCallRevert(address(0x0e), bytes4(0x00000000), bytes("mocked"));
+    function testSafeVerifyReturnsFalseWhenG2AddPrecompileCallFails() public {
+        vm.mockCallRevert(address(0x0d), bytes4(0x00000000), bytes("mocked"));
 
-        vm.expectRevert(bytes("g2msm failed"));
+        vm.expectRevert(bytes("g2add failed"));
         verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_COMPRESSED);
         assertFalse(verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_COMPRESSED));
 
         vm.clearMockedCalls();
     }
 
-    function testVerifyRevertsAndSafeVerifyRejectsOffCurveUncompressedPoint() public {
+    function testVerifyAndSafeVerifyRejectOffCurveUncompressedPoint() public view {
         bytes memory malformed = new bytes(192);
         malformed[191] = 0x01; // (x, y) = (0, 1) is not on the curve.
 
-        vm.expectRevert(bytes("g2msm failed"));
-        verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed);
+        uint256 gasBefore = gasleft();
+        assertFalse(verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed));
+        uint256 gasUsed = gasBefore - gasleft();
+        assertLt(gasUsed, 50_000, "off-curve uncompressed point should reject cheaply before pairing");
+
         assertFalse(verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed));
     }
 
@@ -350,11 +456,21 @@ contract DrandVerifierDefaultTest is Test {
         bytes memory tampered = bytes(SIG_ONE_UNCOMPRESSED);
         tampered[0] = bytes1(uint8(tampered[0]) ^ 0x01);
 
-        _assertNotVerifiedOrReverted(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, tampered);
+        uint256 gasBefore = gasleft();
+        assertFalse(verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, tampered));
+        uint256 gasUsed = gasBefore - gasleft();
+        assertLt(gasUsed, 50_000, "bit-flipped uncompressed point should reject cheaply before pairing");
     }
 
     function testVerifyRejectsUncompressedSignatureWithNonCanonicalFieldElement() public view {
-        _assertNotVerifiedOrReverted(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, _uncompressedSignatureWithX1EqualFieldPrime());
+        uint256 gasBefore = gasleft();
+        assertFalse(verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, _uncompressedSignatureWithX1EqualFieldPrime()));
+        uint256 gasUsed = gasBefore - gasleft();
+        assertLt(gasUsed, 50_000, "non-canonical uncompressed point should reject cheaply before pairing");
+
+        assertFalse(
+            verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, _uncompressedSignatureWithX1EqualFieldPrime())
+        );
     }
 
     /// forge-config: default.fuzz.runs = 32
@@ -425,9 +541,6 @@ contract DrandVerifierDefaultTest is Test {
     /// forge-config: default.fuzz.runs = 32
     function testFuzzVerifyRejectsRandomCompressedPayload(uint64 round, bytes32 a, bytes32 b, bytes32 c) public view {
         bytes memory randomCompressed = abi.encodePacked(a, b, c);
-        assembly {
-            mstore(randomCompressed, 96)
-        }
 
         vm.assume(!(round == ROUND_ONE && keccak256(randomCompressed) == keccak256(SIG_ONE_COMPRESSED)));
         vm.assume(!(round == ROUND_TWO && keccak256(randomCompressed) == keccak256(SIG_TWO_COMPRESSED)));
@@ -512,7 +625,7 @@ contract DrandVerifierDefaultTest is Test {
         string[] memory command = new string[](3);
         command[0] = "curl";
         command[1] = "-fsSL";
-        command[2] = string.concat("https://api.drand.sh/", DEFAULT_CHAIN_HASH, "/public/latest");
+        command[2] = string.concat("https://api.drand.sh/v2/chains/", DEFAULT_CHAIN_HASH, "/rounds/latest");
 
         bytes memory response = vm.ffi(command);
         return string(response);
