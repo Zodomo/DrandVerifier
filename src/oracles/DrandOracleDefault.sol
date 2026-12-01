@@ -40,6 +40,11 @@ contract DrandOracleDefault is IDrandOracleDefault {
         return DrandVerifierDefault.verify(round, previousSignature, signature);
     }
 
+    /// @notice Non-reverting wrapper around `verify`.
+    /// @dev Infinity, non-canonical coordinates, and off-curve points are rejected cheaply before pairing.
+    ///      On-curve points outside the prime-order G2 subgroup still reach `BLS12_PAIRING_CHECK`, which
+    ///      consumes all forwarded gas on error per EIP-2537; callers that must continue after failure
+    ///      should pass an explicit gas limit (e.g., `oracle.safeVerify{gas: ...}(...)`).
     function safeVerify(uint64 round, bytes memory previousSignature, bytes memory signature)
         public
         view

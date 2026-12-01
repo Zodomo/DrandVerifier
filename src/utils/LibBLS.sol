@@ -491,18 +491,9 @@ library LibBLS {
         view
         returns (uint128 outHi, uint256 outLo)
     {
-        (uint128 a2Hi, uint256 a2Lo) = _fpSquare(aHi, aLo);
-        return _fpMulWithFirstSquare(aHi, aLo, a2Hi, a2Lo, bHi, bLo);
-    }
-
-    /// @notice Multiplies a and b modulo p when a^2 mod p is already computed.
-    function _fpMulWithFirstSquare(uint128 aHi, uint256 aLo, uint128 a2Hi, uint256 a2Lo, uint128 bHi, uint256 bLo)
-        private
-        view
-        returns (uint128 outHi, uint256 outLo)
-    {
         (outHi, outLo) = _fpAddMod(aHi, aLo, bHi, bLo);
         (outHi, outLo) = _fpSquare(outHi, outLo);
+        (uint128 a2Hi, uint256 a2Lo) = _fpSquare(aHi, aLo);
         (outHi, outLo) = _fpSubMod(outHi, outLo, a2Hi, a2Lo);
         (uint128 b2Hi, uint256 b2Lo) = _fpSquare(bHi, bLo);
         (outHi, outLo) = _fpSubMod(outHi, outLo, b2Hi, b2Lo);
@@ -570,7 +561,8 @@ library LibBLS {
     }
 
     /// @notice Computes modular exponentiation in Fp using MODEXP precompile (0x05).
-    /// @dev Uses a 32-byte exponent when expHi == 0 and a 48-byte exponent otherwise to minimize MODEXP gas.
+    /// @dev Packs the 381-bit base and modulus into 48 bytes (and uses a 32-byte or 48-byte exponent)
+    ///      to minimize EIP-2565 / EIP-7883 MODEXP gas costs.
     /// @param baseHi High 128 bits of base.
     /// @param baseLo Low 256 bits of base.
     /// @param expHi High 128 bits of exponent.
@@ -585,49 +577,49 @@ library LibBLS {
         bool ok;
 
         if (expHi == 0) {
-            bytes memory buf = new bytes(256);
+            bytes memory buf = new bytes(224);
             assembly {
                 let start := add(buf, 32)
                 let p := start
-                mstore(p, 64)
+                mstore(p, 48)
                 p := add(p, 32)
                 mstore(p, 32)
                 p := add(p, 32)
-                mstore(p, 64)
+                mstore(p, 48)
                 p := add(p, 32)
 
-                mstore(p, baseHi)
-                p := add(p, 32)
+                mstore(p, shl(128, baseHi))
+                p := add(p, 16)
                 mstore(p, baseLo)
                 p := add(p, 32)
 
                 mstore(p, expLo)
                 p := add(p, 32)
 
-                mstore(p, P_HI)
-                p := add(p, 32)
+                mstore(p, shl(128, P_HI))
+                p := add(p, 16)
                 mstore(p, P_LO)
 
-                let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 256, start, 64)
-                ok := and(callOk, eq(returndatasize(), 64))
+                let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 224, start, 48)
+                ok := and(callOk, eq(returndatasize(), 48))
 
-                outHi := mload(start)
-                outLo := mload(add(start, 32))
+                outHi := shr(128, mload(start))
+                outLo := mload(add(start, 16))
             }
         } else {
-            bytes memory buf = new bytes(272);
+            bytes memory buf = new bytes(240);
             assembly {
                 let start := add(buf, 32)
                 let p := start
-                mstore(p, 64)
+                mstore(p, 48)
                 p := add(p, 32)
                 mstore(p, 48)
                 p := add(p, 32)
-                mstore(p, 64)
+                mstore(p, 48)
                 p := add(p, 32)
 
-                mstore(p, baseHi)
-                p := add(p, 32)
+                mstore(p, shl(128, baseHi))
+                p := add(p, 16)
                 mstore(p, baseLo)
                 p := add(p, 32)
 
@@ -636,15 +628,15 @@ library LibBLS {
                 mstore(p, expLo)
                 p := add(p, 32)
 
-                mstore(p, P_HI)
-                p := add(p, 32)
+                mstore(p, shl(128, P_HI))
+                p := add(p, 16)
                 mstore(p, P_LO)
 
-                let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 272, start, 64)
-                ok := and(callOk, eq(returndatasize(), 64))
+                let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 240, start, 48)
+                ok := and(callOk, eq(returndatasize(), 48))
 
-                outHi := mload(start)
-                outLo := mload(add(start, 32))
+                outHi := shr(128, mload(start))
+                outLo := mload(add(start, 16))
             }
         }
 
@@ -855,27 +847,30 @@ library LibBLS {
         (out.c1_hi, out.c1_lo) = _fpSubMod(out.c1_hi, out.c1_lo, c1SqHi, c1SqLo);
     }
 
-    /// @notice Cubes an Fp2 element using 6 Fp squares.
-    /// @dev (c0 + i*c1)^3 = c0*(c0^2 - 3*c1^2) + i*c1*(3*c0^2 - c1^2).
+    /// @notice Cubes an Fp2 element using 4 short Fp cubes.
+    /// @dev (a + i*b)^3 = (2*a^3 - ((a+b)^3 + (a-b)^3)/2) + i*(((a+b)^3 - (a-b)^3)/2 - 2*b^3).
     /// @param a The Fp2 element to cube.
     /// @return out The cubed value in Fp2.
     function _fp2Cube(Fp2 memory a) internal view returns (Fp2 memory out) {
-        (uint128 c0SqHi, uint256 c0SqLo) = _fpSquare(a.c0_hi, a.c0_lo);
-        (uint128 c1SqHi, uint256 c1SqLo) = _fpSquare(a.c1_hi, a.c1_lo);
+        (uint128 a3Hi, uint256 a3Lo) = _fpCube(a.c0_hi, a.c0_lo);
+        (out.c0_hi, out.c0_lo) = _fpAddMod(a3Hi, a3Lo, a3Hi, a3Lo);
 
-        {
-            (uint128 threeC1SqHi, uint256 threeC1SqLo) = _fpAddMod(c1SqHi, c1SqLo, c1SqHi, c1SqLo);
-            (threeC1SqHi, threeC1SqLo) = _fpAddMod(threeC1SqHi, threeC1SqLo, c1SqHi, c1SqLo);
-            (uint128 realFactorHi, uint256 realFactorLo) = _fpSubMod(c0SqHi, c0SqLo, threeC1SqHi, threeC1SqLo);
-            (out.c0_hi, out.c0_lo) = _fpMulWithFirstSquare(a.c0_hi, a.c0_lo, c0SqHi, c0SqLo, realFactorHi, realFactorLo);
-        }
+        (uint128 b3Hi, uint256 b3Lo) = _fpCube(a.c1_hi, a.c1_lo);
+        (out.c1_hi, out.c1_lo) = _fpAddMod(b3Hi, b3Lo, b3Hi, b3Lo);
 
-        {
-            (uint128 threeC0SqHi, uint256 threeC0SqLo) = _fpAddMod(c0SqHi, c0SqLo, c0SqHi, c0SqLo);
-            (threeC0SqHi, threeC0SqLo) = _fpAddMod(threeC0SqHi, threeC0SqLo, c0SqHi, c0SqLo);
-            (uint128 imagFactorHi, uint256 imagFactorLo) = _fpSubMod(threeC0SqHi, threeC0SqLo, c1SqHi, c1SqLo);
-            (out.c1_hi, out.c1_lo) = _fpMulWithFirstSquare(a.c1_hi, a.c1_lo, c1SqHi, c1SqLo, imagFactorHi, imagFactorLo);
-        }
+        (uint128 s3Hi, uint256 s3Lo) = _fpAddMod(a.c0_hi, a.c0_lo, a.c1_hi, a.c1_lo);
+        (s3Hi, s3Lo) = _fpCube(s3Hi, s3Lo);
+
+        (uint128 d3Hi, uint256 d3Lo) = _fpSubMod(a.c0_hi, a.c0_lo, a.c1_hi, a.c1_lo);
+        (d3Hi, d3Lo) = _fpCube(d3Hi, d3Lo);
+
+        (uint128 halfHi, uint256 halfLo) = _fpAddMod(s3Hi, s3Lo, d3Hi, d3Lo);
+        (halfHi, halfLo) = _fpDiv2Mod(halfHi, halfLo);
+        (out.c0_hi, out.c0_lo) = _fpSubMod(out.c0_hi, out.c0_lo, halfHi, halfLo);
+
+        (halfHi, halfLo) = _fpSubMod(s3Hi, s3Lo, d3Hi, d3Lo);
+        (halfHi, halfLo) = _fpDiv2Mod(halfHi, halfLo);
+        (out.c1_hi, out.c1_lo) = _fpSubMod(halfHi, halfLo, out.c1_hi, out.c1_lo);
     }
 
     /// @notice Adds two Fp2 elements.

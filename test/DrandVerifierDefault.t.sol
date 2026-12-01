@@ -441,6 +441,35 @@ contract DrandVerifierDefaultTest is Test {
         assertFalse(verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed));
     }
 
+    function testVerifyAndSafeVerifyRejectOnCurveNonSubgroupPoint() public view {
+        // Deterministic point on E2 (x = 1 + i) outside the prime-order G2 subgroup ([r]P != O).
+        bytes memory nonSubgroupCompressed =
+            hex"800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001";
+        bytes memory nonSubgroupUncompressed =
+            hex"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100cc12449be6ac4e7f367e7242250427c4fb4c39325d3164ad397c1837a90f0ea1a534757df374dd6569345eb41ed76e17faa6201231304f270b858dad9462089f2a5b83388e4b10773abc1eef6d193b9fce4e8ea2d9d28e3c3a315aa7de14ca";
+
+        assertEq(verifier.decompressSignature(nonSubgroupCompressed), nonSubgroupUncompressed);
+
+        // Caller-side gas limit bounds EIP-2537 pairing error gas burn on non-subgroup inputs.
+        assertFalse(verifier.verify{gas: 400_000}(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, nonSubgroupCompressed));
+        assertFalse(verifier.verify{gas: 400_000}(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, nonSubgroupUncompressed));
+        assertFalse(verifier.safeVerify{gas: 400_000}(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, nonSubgroupCompressed));
+        assertFalse(verifier.safeVerify{gas: 400_000}(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, nonSubgroupUncompressed));
+
+        (bool verified, bytes32 normalizedHash, bytes memory canonicalSignature) =
+            verifier.verifyCanonical{gas: 400_000}(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, nonSubgroupUncompressed);
+        assertFalse(verified);
+        assertEq(normalizedHash, bytes32(0));
+        assertEq(canonicalSignature, bytes(""));
+
+        bytes32 chainScopedHash;
+        (verified, normalizedHash, chainScopedHash) =
+            verifier.verifyNormalized{gas: 400_000}(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, nonSubgroupCompressed);
+        assertFalse(verified);
+        assertEq(normalizedHash, bytes32(0));
+        assertEq(chainScopedHash, bytes32(0));
+    }
+
     function testVerifyRejectsCompressedSignatureWithSignBitFlipped() public view {
         bytes memory tampered = bytes(SIG_ONE_COMPRESSED);
         tampered[0] = bytes1(uint8(tampered[0]) ^ 0x20);

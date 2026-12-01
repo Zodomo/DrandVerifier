@@ -98,6 +98,10 @@ library DrandVerifierQuicknet {
     /// @param sig The current round signature bytes in compressed (48) or uncompressed (96) G1 form.
     /// @return True when the signature is valid for the provided round and quicknet public key.
     function verify(uint64 round, bytes memory sig) internal view returns (bool) {
+        uint256 signatureLength = sig.length;
+        if (signatureLength != COMPRESSED_G1_SIG_LENGTH && signatureLength != UNCOMPRESSED_G1_SIG_LENGTH) {
+            return false;
+        }
         return LibBLS.verifyQuicknetSignature(sig, PUBLIC_KEY(), bytes(DST), roundMessageHash(round));
     }
 
@@ -105,12 +109,17 @@ library DrandVerifierQuicknet {
     /// @dev Decodes the signature once. Invalid signatures return `(false, 0, "")`;
     /// malformed compressed encodings can revert.
     function verifyCanonical(uint64 round, bytes memory sig) internal view returns (bool, bytes32, bytes memory) {
+        uint256 signatureLength = sig.length;
+        if (signatureLength != COMPRESSED_G1_SIG_LENGTH && signatureLength != UNCOMPRESSED_G1_SIG_LENGTH) {
+            return (false, bytes32(0), bytes(""));
+        }
+
         (bool verified, BLS2.PointG1 memory signaturePoint) =
             LibBLS.decodeAndVerifyQuicknetSignature(sig, PUBLIC_KEY(), bytes(DST), roundMessageHash(round));
         if (!verified) return (false, bytes32(0), bytes(""));
 
         bytes memory canonicalSignature =
-            sig.length == UNCOMPRESSED_G1_SIG_LENGTH ? sig : BLS2.g1Marshal(signaturePoint);
+            signatureLength == UNCOMPRESSED_G1_SIG_LENGTH ? sig : BLS2.g1Marshal(signaturePoint);
         bytes32 normalizedRoundHash = keccak256(abi.encodePacked(canonicalSignature, round));
         return (true, normalizedRoundHash, canonicalSignature);
     }

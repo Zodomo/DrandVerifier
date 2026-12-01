@@ -409,6 +409,36 @@ contract DrandVerifierQuicknetTest is Test {
         assertFalse(verifier.safeVerify(ROUND_ONE, malformed));
     }
 
+    function testVerifyAndSafeVerifyRejectOnCurveNonSubgroupPoint() public view {
+        // Deterministic point on E1 (x = 4) outside the prime-order G1 subgroup ([r]P != O).
+        bytes memory nonSubgroupCompressed =
+            hex"800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004";
+        bytes memory nonSubgroupUncompressed =
+            hex"0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000040a989badd40d6212b33cffc3f3763e9bc760f988c9926b26da9dd85e928483446346b8ed00e1de5d5ea93e354abe706c";
+
+        assertEq(verifier.decompressSignature(nonSubgroupCompressed), nonSubgroupUncompressed);
+        assertTrue(LibBLS._isCanonicalAndOnCurveG1(BLS2.g1Unmarshal(nonSubgroupUncompressed)));
+
+        // Caller-side gas limit bounds EIP-2537 pairing error gas burn on non-subgroup inputs.
+        assertFalse(verifier.verify{gas: 300_000}(ROUND_ONE, nonSubgroupCompressed));
+        assertFalse(verifier.verify{gas: 300_000}(ROUND_ONE, nonSubgroupUncompressed));
+        assertFalse(verifier.safeVerify{gas: 300_000}(ROUND_ONE, nonSubgroupCompressed));
+        assertFalse(verifier.safeVerify{gas: 300_000}(ROUND_ONE, nonSubgroupUncompressed));
+
+        (bool verified, bytes32 normalizedHash, bytes memory canonicalSignature) =
+            verifier.verifyCanonical{gas: 300_000}(ROUND_ONE, nonSubgroupUncompressed);
+        assertFalse(verified);
+        assertEq(normalizedHash, bytes32(0));
+        assertEq(canonicalSignature, bytes(""));
+
+        bytes32 chainScopedHash;
+        (verified, normalizedHash, chainScopedHash) =
+            verifier.verifyNormalized{gas: 300_000}(ROUND_ONE, nonSubgroupCompressed);
+        assertFalse(verified);
+        assertEq(normalizedHash, bytes32(0));
+        assertEq(chainScopedHash, bytes32(0));
+    }
+
     function testSafeVerifyReturnsFalseWhenModexpPrecompileCallFails() public {
         vm.mockCallRevert(address(0x05), bytes4(0x00000000), bytes("mocked"));
 

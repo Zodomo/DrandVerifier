@@ -108,7 +108,13 @@ library DrandVerifierDefault {
     /// @param previousSig The 96-byte compressed previous round signature bytes from drand beacon payload.
     /// @param sig The current round signature bytes in compressed (96) or uncompressed (192) G2 form.
     function verify(uint64 round, bytes memory previousSig, bytes memory sig) internal view returns (bool) {
-        if (previousSig.length != COMPRESSED_G2_SIG_LENGTH) return false;
+        uint256 signatureLength = sig.length;
+        if (
+            previousSig.length != COMPRESSED_G2_SIG_LENGTH
+                || (signatureLength != COMPRESSED_G2_SIG_LENGTH && signatureLength != UNCOMPRESSED_G2_SIG_LENGTH)
+        ) {
+            return false;
+        }
 
         bytes32 digest = roundMessageHash(round, previousSig);
         return LibBLS.verifyDefaultSignature(sig, PUBLIC_KEY(), bytes(DST), digest);
@@ -122,7 +128,13 @@ library DrandVerifierDefault {
         view
         returns (bool, bytes32, bytes memory)
     {
-        if (previousSig.length != COMPRESSED_G2_SIG_LENGTH) return (false, bytes32(0), bytes(""));
+        uint256 signatureLength = sig.length;
+        if (
+            previousSig.length != COMPRESSED_G2_SIG_LENGTH
+                || (signatureLength != COMPRESSED_G2_SIG_LENGTH && signatureLength != UNCOMPRESSED_G2_SIG_LENGTH)
+        ) {
+            return (false, bytes32(0), bytes(""));
+        }
 
         bytes32 digest = roundMessageHash(round, previousSig);
         (bool verified, BLS2.PointG2 memory signaturePoint) =
@@ -130,7 +142,7 @@ library DrandVerifierDefault {
         if (!verified) return (false, bytes32(0), bytes(""));
 
         bytes memory canonicalSignature =
-            sig.length == UNCOMPRESSED_G2_SIG_LENGTH ? sig : BLS2.g2Marshal(signaturePoint);
+            signatureLength == UNCOMPRESSED_G2_SIG_LENGTH ? sig : BLS2.g2Marshal(signaturePoint);
         bytes32 normalizedRoundHash = keccak256(abi.encodePacked(canonicalSignature, round));
         return (true, normalizedRoundHash, canonicalSignature);
     }

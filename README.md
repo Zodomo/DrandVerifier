@@ -125,7 +125,7 @@ In this repository, `LibBLS` provides validated compressed G1 and G2 decoding (e
 2. Call `verify(round, sig)` with either compressed (48-byte) or uncompressed (96-byte) signature.
 3. Use `decompressSignature(...)` offchain only if you explicitly need uncompressed bytes.
 4. Or pass raw API JSON directly to `verifyAPI(apiResponse)` for simpler integration (with extra gas for JSON parsing).
-5. Use `safeVerify` to return `false` for signature-decoding or precompile failures. Callers must still supply enough gas for verification.
+5. Use `safeVerify` to return `false` for signature-decoding or precompile failures. Callers must still supply enough gas for verification, and callers that must continue executing after a failed check should pass a caller-side gas limit (`oracle.safeVerify{gas: ...}(...)`) because an on-curve point outside the G1 subgroup fails inside `BLS12_PAIRING_CHECK` and consumes all forwarded gas per EIP-2537.
 6. Use `verifyNormalized(round, sig)` when you need consistent randomness outputs across compressed/uncompressed signature representations.
 
 For linked Quicknet verification, call `DrandVerifierQuicknetLib.verifyCanonical(round, sig)` and use its internal `scopedHash(normalized)` only after successful verification. Linked `verifyNormalized` scopes its output to the consuming contract and current chain, not the library address. Ordinary calls to `DrandOracleQuicknet.verifyNormalized` scope the output to the oracle instead.
@@ -139,7 +139,7 @@ For linked Quicknet verification, call `DrandVerifierQuicknetLib.verifyCanonical
 3. Call `verify(round, previousSignature, sig)` with either compressed (96-byte) or uncompressed (192-byte) signature.
 4. `decompressSignature(...)` can be used offchain when you need uncompressed form.
 5. Or pass raw API JSON directly to `verifyAPI(apiResponse)` for simpler integration (with extra gas for JSON parsing).
-6. Use `safeVerify` to return `false` for signature-decoding or precompile failures. Callers must still supply enough gas for verification.
+6. Use `safeVerify` to return `false` for signature-decoding or precompile failures. Callers must still supply enough gas for verification, and callers that must continue executing after a failed check should pass a caller-side gas limit (`oracle.safeVerify{gas: ...}(...)`) because an on-curve point outside the G2 subgroup fails inside `BLS12_PAIRING_CHECK` and consumes all forwarded gas per EIP-2537.
 7. Use `verifyNormalized(round, previousSignature, sig)` when you need consistent randomness outputs across compressed/uncompressed signature representations.
 
 For linked Default verification, call `DrandVerifierDefaultLib.verifyCanonical(round, previousSignature, sig)` and use its internal `scopedHash(normalized)` only after successful verification. Linked `verifyNormalized` scopes its output to the consuming contract and current chain, not the library address. Ordinary calls to `DrandOracleDefault.verifyNormalized` scope the output to the oracle instead.
@@ -236,6 +236,8 @@ Coverage includes:
 - Both oracle contracts are stateless verifiers only (no freshness tracking or replay prevention).
 - Both rely on target-chain support for required BLS12-381 precompiles included in the Pectra hard fork.
 - The Foundry build pins `evm_version = "prague"` with `optimizer = true` (`200` runs) so deployed bytecode remains compatible with Pectra chains and stays well below EIP-170's size limit. Validate required precompiles on your deployment chain.
+- Canonical and on-curve pre-checks reject infinity, coordinates `>= p`, and off-curve points cheaply before pairing, but an on-curve point outside the prime-order subgroup still fails inside EIP-2537 `BLS12_PAIRING_CHECK` and burns all gas forwarded to that precompile call (catching the failure in `safeVerify` does not refund burned gas). Callers that must survive verification failure in the same transaction should bound the call with a caller-side gas limit.
+- `.gas-snapshot` is recorded with `forge snapshot --no-match-test "FFI|Fuzz"` to keep gas baselines deterministic and free of live network / randomized fuzz noise.
 - For state-changing use, caller contracts should define freshness/replay policy explicitly.
 
 ---
@@ -296,7 +298,7 @@ This gives public verifiability without trusting a single node or a private API 
 - [drand security model](https://docs.drand.love/docs/security-model/)
 - [drand protocol specification](https://docs.drand.love/docs/specification/)
 - [drand timelock encryption](https://docs.drand.love/docs/timelock-encryption/)
-- [Chainlink VRF security considerations](https://docs.chain.link/v2-5/security)
+- [Chainlink VRF security considerations](https://docs.chain.link/vrf/v2-5/security)
 - [Chainlink VRF billing](https://docs.chain.link/vrf/v2-5/billing)
 - [EIP-4399 (`PREVRANDAO`)](https://eips.ethereum.org/EIPS/eip-4399)
 - [randa-mu/bls-solidity](https://github.com/randa-mu/bls-solidity)

@@ -583,7 +583,8 @@ contract LibBLSTest is Test {
         assertTrue(pairingSuccess);
 
         sigWords[0] ^= 1;
-        (pairingSuccess, callSuccess) = harness.verifySingleG2(sigWords, verifierDefault.PUBLIC_KEY(), msgWords);
+        (pairingSuccess, callSuccess) =
+            harness.verifySingleG2{gas: 250_000}(sigWords, verifierDefault.PUBLIC_KEY(), msgWords);
         if (callSuccess) {
             assertFalse(pairingSuccess);
         }
