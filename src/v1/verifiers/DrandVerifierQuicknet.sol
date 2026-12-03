@@ -3,9 +3,9 @@ pragma solidity ^0.8.34;
 
 import {LibBLS} from "../utils/LibBLS.sol";
 import {LibHex} from "../utils/LibHex.sol";
-import {LibString} from "../../lib/solady/src/utils/LibString.sol";
-import {BLS2} from "../../lib/bls-solidity/src/libraries/BLS2.sol";
-import {JSONParserLib} from "../../lib/solady/src/utils/JSONParserLib.sol";
+import {LibString} from "../../../lib/solady/src/utils/LibString.sol";
+import {BLS2} from "../../../lib/bls-solidity/src/libraries/BLS2.sol";
+import {JSONParserLib} from "../../../lib/solady/src/utils/JSONParserLib.sol";
 
 /// @title DrandVerifierQuicknet
 /// @notice Internal verifier library for drand quicknet BLS12-381 signatures.
@@ -128,6 +128,7 @@ library DrandVerifierQuicknet {
     /// @dev Returns `(verified, normalizedRoundHash, chainScopedHash)` where:
     /// - `normalizedRoundHash = keccak256(canonicalG1SignaturePoint || round)`
     /// - `chainScopedHash = keccak256(DOMAIN_SEPARATOR || normalizedRoundHash || address(this) || block.chainid)`
+    /// Note: `chainScopedHash` is scoped to the consuming contract and chain, not per-session or per-request.
     function verifyNormalized(uint64 round, bytes memory sig) internal view returns (bool, bytes32, bytes32) {
         (bool verified, bytes32 normalizedRoundHash,) = verifyCanonical(round, sig);
         if (!verified) return (false, bytes32(0), bytes32(0));

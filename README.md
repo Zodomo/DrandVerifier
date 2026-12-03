@@ -4,100 +4,91 @@
 
 # DrandVerifier
 
-Stateless Solidity drand verification stack for two BLS12-381 networks:
+Stateless Solidity drand verification stack for two BLS12-381 networks (**Quicknet** and **Default**), organized into **`v2`** (current) and **`v1`** (legacy).
 
-- **Quicknet** (`DrandOracleQuicknet` standalone oracle, `DrandVerifierQuicknet` internal library, `DrandVerifierQuicknetLib` linked library)
-- **Default network** (`DrandOracleDefault` deployable oracle, `DrandVerifierDefault` internal library, `DrandVerifierDefaultLib` linked library)
+> **Note:** **v2 is still subject to change.** Pin a specific commit hash when integrating in production.
 
-The project uses an in-repo internal library (`LibBLS`) for BLS12-381 cryptographic operations and EIP-2537 precompile calls, alongside vendored `bls-solidity` (`BLS2`) point types and raw uncompressed marshaling/unmarshaling helpers.
+**DISCLAIMER:** This code has not been professionally audited. It was developed, tested, and self-audited with AI. Include any contracts you integrate within your own audit scope.
 
-**DISCLAIMER:** This code has not been professionally audited. It was developed, tested, and self-audited with AI. The `bls-solidity` library may have been audited, but include any of this within your audit scope if you're getting one.
+---
+
+## v2 vs v1 overview
+
+- **`src/v2/` (recommended for new integrations — still subject to change)**
+  - **Zero-dependency core:** `src/v2/verifiers/*` and `src/v2/utils/LibBLSV2.sol` have **no external dependencies** (no `bls-solidity` and no `solady` required). Consumers importing only core verifiers or linked libraries do not need recursive submodules.
+  - **Ultra-slim linked facades:** `DrandVerifierQuicknetLibV2` and `DrandVerifierDefaultLibV2` expose only 4 external functions (`verify`, `verifyCanonical`, `verifyNormalized`, `decompressSignature`), keeping deployed linked bytecode and ABI minimal (~40% smaller for Quicknet and ~31% smaller for Default under identical default compiler settings). Constants, `PUBLIC_KEY()`, `roundMessageHash()`, `scopedHash()`, and schedule helpers stay `internal` (zero `DELEGATECALL` and zero linked bytecode overhead).
+  - **Optional API layer separated:** Solady-backed JSON parsing and URL helpers (`decodeAPIResponse`, `deriveDrandRequest`, `DRAND_API_REQUEST`) live in `src/v2/api/` (`DrandAPIQuicknetV2`, `DrandAPIDefaultV2`); the standalone `DrandOracle*V2` contracts expose `verifyAPI`, `deriveDrandRequest`, and `DRAND_API_REQUEST` externally (while `decodeAPIResponse` remains an internal API-library helper).
+  - **Unified non-reverting verification semantics:** `verify`, `verifyCanonical`, and `verifyNormalized` return `false` (and zero/empty outputs) uniformly for all malformed proof encodings — compressed or uncompressed (wrong length, bad flags, infinity, non-canonical coordinates, or off-curve points). Calldata lengths are checked at external boundaries before copying into memory. `decompressSignature` stays strict and reverts (`InvalidCompressedG1Signature` / `InvalidCompressedG2Signature`).
+  - **Pure round-schedule helpers & metadata constants:** Adds `CHAIN_HASH`, `SCHEME_ID`, `roundAt(uint256)`, `nextRoundAfter(uint256)`, and strict `roundTimestamp(uint64)` (reverts with `InvalidRound` on round `0`; `roundAt` / `nextRoundAfter` revert with `RoundOverflow` instead of truncating `uint64`).
+  - **Compiler floor:** `pragma solidity ^0.8.27;` (first compiler supporting `--evm-version prague` and `MCOPY`), tested in CI on both `0.8.27` and `0.8.34` while default builds remain pinned to `solc = "0.8.34"` / `evm_version = "prague"`.
+  - **Offline consecutive vectors:** `test/v2/vectors/DrandQuicknetVectors.sol` ships 5 real consecutive Quicknet beacons (`20791007..20791011`) with zero `forge-std` dependency.
+
+- **`src/v1/` (legacy)**
+  - Preserves the original pre-v2 interfaces, libraries, contracts, and behavior (including `bls-solidity` `BLS2` point types, combined API/verifier libraries, and `IDrandOracle*.deriveDrandRequest` restored to `external view`).
+  - **v1 migration note:** Existing imports from `src/...` must be updated to `src/v1/...`, and any caller typing `IDrandOracle*.deriveDrandRequest` as `pure` against the v1 interface must update to `view` or migrate to `IDrandOracle*V2`.
+  - Kept intact for existing integrations and backwards compatibility while v2 stabilizes.
+
+---
+
+## Repository structure
+
+```text
+src/
+├── v2/
+│   ├── utils/
+│   │   ├── LibBLSV2.sol                  # Zero-dep BLS12-381 types, codecs, math, hash-to-curve, pairing
+│   │   └── LibHexV2.sol                  # Zero-dep ASCII hex decoder (used by optional API layer)
+│   ├── verifiers/
+│   │   ├── DrandVerifierQuicknetV2.sol   # Zero-dep internal Quicknet verifier + constants + schedule
+│   │   ├── DrandVerifierQuicknetLibV2.sol# Zero-dep 4-function linked Quicknet facade
+│   │   ├── DrandVerifierDefaultV2.sol    # Zero-dep internal Default verifier + constants + schedule
+│   │   └── DrandVerifierDefaultLibV2.sol # Zero-dep 4-function linked Default facade
+│   ├── api/
+│   │   ├── DrandAPIQuicknetV2.sol        # Optional Solady-backed JSON/URL helpers (Quicknet)
+│   │   └── DrandAPIDefaultV2.sol         # Optional Solady-backed JSON/URL helpers (Default)
+│   ├── interfaces/
+│   │   ├── IDrandOracleQuicknetV2.sol
+│   │   └── IDrandOracleDefaultV2.sol
+│   └── oracles/
+│       ├── DrandOracleQuicknetV2.sol     # Standalone STATICCALL Quicknet oracle (core + API)
+│       └── DrandOracleDefaultV2.sol      # Standalone STATICCALL Default oracle (core + API)
+└── v1/                                   # Legacy v1 interfaces, oracles, utils, and verifiers
+test/
+├── v2/
+│   ├── vectors/DrandQuicknetVectors.sol  # 5 real consecutive Quicknet beacons (20791007..20791011)
+│   ├── utils/LibBLSV2Harness.sol
+│   ├── DrandVerifierQuicknetV2.t.sol
+│   ├── DrandVerifierDefaultV2.t.sol
+│   └── LibBLSV2.t.sol
+└── v1/                                   # Legacy v1 test suites
+```
 
 ---
 
 ## Why verify drand signatures onchain?
 
-For many apps, the value is not just “getting a provably random value", but getting randomness that is publicly retrievable and independently verifiable without a privileged oracle callback path. This is randomness your users can copy and paste into your app.
+For many apps, the value is not just getting a provably random value, but getting randomness that is publicly retrievable and independently verifiable without a privileged oracle callback path.
 
-With drand, beacon data is public (`round`, `signature`) and can be fetched from public endpoints, then submitted onchain by anyone. That means integrators are not forced into a provider-managed callback flow with subscription/premium mechanics, and users can still supply signature data directly (including via a block explorer) if a frontend is unavailable. In this model, you pay normal transaction gas for your own app flow and verification, not an additional oracle fulfillment callback into your contract. You can then use this signature as a random number after hashing it.
+With drand, beacon data is public (`round`, `signature`) and can be fetched from public endpoints, then submitted onchain by anyone. Integrators are not forced into a provider-managed callback flow with subscription/premium mechanics, and users can still supply signature data directly if a frontend is unavailable.
 
-Security-wise, this only gives the intended “external randomness” properties if integration is done correctly: commit to a specific future round before reveal, stop accepting user inputs that could be adapted after commitment, and enforce freshness/replay policy in the consuming contract.
-
----
-
-## What this project includes
-
-- `src/verifiers/DrandVerifierQuicknet.sol`
-  - Internal quicknet verifier library (for embedding in other contracts).
-  - Accepts **compressed** (48-byte) and **uncompressed** (96-byte) G1 signatures.
-- `src/verifiers/DrandVerifierQuicknetLib.sol`
-  - Linked Quicknet entrypoints that reuse the internal implementation.
-  - Keeps BLS verification outside the consuming contract's bytecode.
-- `src/verifiers/DrandVerifierDefault.sol`
-  - Internal default network verifier library (for embedding in other contracts).
-  - Verifies chained beacons with `sha256(previous_signature || uint64(round))`.
-  - Accepts **compressed** (96-byte) and **uncompressed** (192-byte) G2 signatures.
-  - Requires `previousSignature.length == 96` (compressed previous round signature bytes for rounds `>= 2`; historical round 1's 32-byte genesis seed is intentionally unsupported).
-- `src/verifiers/DrandVerifierDefaultLib.sol`
-  - Linked Default entrypoints that reuse the internal implementation.
-  - Keeps BLS verification outside the consuming contract's bytecode.
-- `src/oracles/DrandOracleQuicknet.sol`
-  - Deployable quicknet oracle contract exposing the external verifier API.
-- `src/oracles/DrandOracleDefault.sol`
-  - Deployable default network oracle contract exposing the external verifier API.
-- `src/utils/LibBLS.sol`
-  - Internal BLS12-381 helper library powering both Quicknet and Default verification paths.
-- `src/interfaces/IDrandOracleQuicknet.sol`
-  - Quicknet oracle interface.
-- `src/interfaces/IDrandOracleDefault.sol`
-  - Default oracle interface.
-- `test/DrandVerifierQuicknet.t.sol`
-  - Quicknet unit/adversarial/fuzz/live-FFI coverage.
-- `test/DrandVerifierDefault.t.sol`
-  - Default network unit/adversarial/fuzz/live-FFI coverage.
-- `test/LibBLS.t.sol`
-  - Direct coverage for LibBLS decoding/math/hash-to-curve/pairing wiring paths.
+Security-wise, this only gives the intended external randomness properties if integration is done correctly: commit to a specific future round before reveal, stop accepting user inputs that could be adapted after commitment, and enforce freshness/replay policy in the consuming contract.
 
 ---
 
-## Verifier libraries vs oracle contracts
+## Consumption modes (internal library vs linked library vs standalone oracle)
 
-The codebase provides three consumption modes:
+The codebase provides three consumption modes for both Quicknet and Default:
 
-- `DrandVerifierQuicknet` and `DrandVerifierDefault` have internal functions. The compiler embeds only the code each consumer uses.
-- `DrandVerifierQuicknetLib` and `DrandVerifierDefaultLib` expose the core verifier APIs as external library functions. Deploy them once and link consumers to their addresses; library calls use `DELEGATECALL`.
-- `src/oracles/*` are standalone contracts. They use the internal implementation and do not require a linked library deployment.
-
-### Quicknet (`bls-unchained-g1-rfc9380`)
-
-- Message digest input: `uint64(round)`
-- Message digest: `sha256(uint64(round))`
-- Signature group: **G1**
-- Public key group: **G2**
-- Contract flow: `LibBLS.verifyQuicknetSignature(...)` (validated G1 decoding, canonical/on-curve/non-infinity checks, RFC 9380 hash-to-G1, and 2-pair EIP-2537 pairing)
-
-### Default (`pedersen-bls-chained`)
-
-- Message digest input: `previous_signature || uint64(round)`
-- Message digest: `sha256(previous_signature || uint64(round))`
-- Signature group: **G2**
-- Public key group: **G1**
-- Contract flow: `LibBLS.verifyDefaultSignature(...)` (validated G2 decoding, canonical/on-curve/non-infinity checks, RFC 9380 hash-to-G2 via `BLS12_G2ADD`, and 2-pair EIP-2537 pairing)
-
-### Which one should you use?
-
-From an onchain randomness perspective, **both networks are functionally usable**. Both provide publicly verifiable drand beacons you can verify onchain.
-
-- Use **Quicknet** for most new integrations when you want faster cadence (3s rounds) and simpler verification inputs (`round + signature`).
-- Use **Default** when you specifically need the chained scheme (`previous_signature` linked into the message).
-
----
-
-## LibBLS
-
-`LibBLS` is the internal BLS12-381 library that powers both `DrandVerifierQuicknet` and `DrandVerifierDefault`.
-
-In this repository, `LibBLS` provides validated compressed G1 and G2 decoding (enforcing compression flags, rejecting infinity, verifying canonical field coordinates `< p`, and verifying square roots on curve), canonical and on-curve pre-checks for uncompressed signatures before pairing, fast `Fp`/`Fp2` arithmetic using short-exponent `MODEXP` calls, RFC 9380 hash-to-G1 and hash-to-G2 mapping (`BLS12_G1ADD` / `BLS12_G2ADD`), and 2-pair EIP-2537 pairing-precompile verification with explicit `returndatasize()` checks.
+1. **Internal library (`DrandVerifierQuicknetV2` / `DrandVerifierDefaultV2`)**
+   - Embedded directly in your contract; `solc` strips unused functions and avoids external library calls (EVM precompile `STATICCALL`s still occur).
+   - Best when your contract has EIP-170 bytecode headroom.
+2. **Linked library (`DrandVerifierQuicknetLibV2` / `DrandVerifierDefaultLibV2`)**
+   - Deployed once and called via `DELEGATECALL`; keeps BLS verification outside the consuming contract's bytecode while preserving `address(this)` for `verifyNormalized`'s `chainScopedHash`.
+   - In v2, exports only 4 external functions (`verify`, `verifyCanonical`, `verifyNormalized`, `decompressSignature`); all constants, schedule helpers, and `scopedHash` are `internal`.
+3. **Standalone oracle (`DrandOracleQuicknetV2` / `DrandOracleDefaultV2`)**
+   - Deployable contract called via `STATICCALL` (EVM-enforced read-only isolation even from `nonpayable` callers) with no Solidity library linking required.
+   - Best when you want EIP-170 savings without linker tooling and only consume `normalizedRoundHash` (note that `verifyNormalized`'s `chainScopedHash` on an ordinary oracle call is scoped to the **oracle's address**, not the caller).
+   - Also exposes `safeVerify`, `verifyAPI`, `deriveDrandRequest`, and metadata getters.
 
 ---
 
@@ -105,98 +96,51 @@ In this repository, `LibBLS` provides validated compressed G1 and G2 decoding (e
 
 | Property | Quicknet | Default |
 |---|---|---|
-| Oracle contract | `DrandOracleQuicknet` | `DrandOracleDefault` |
-| Internal library | `DrandVerifierQuicknet` | `DrandVerifierDefault` |
-| Linked library | `DrandVerifierQuicknetLib` | `DrandVerifierDefaultLib` |
 | drand scheme | `bls-unchained-g1-rfc9380` | `pedersen-bls-chained` |
-| Hash input | `round` | `previous_signature + round` |
-| Signature bytes accepted | 48 (compressed G1) / 96 (uncompressed G1) | 96 (compressed G2) / 192 (uncompressed G2) |
-| Signature group | G1 | G2 |
-| Public key group | G2 | G1 |
-| Verification backend in this repo | `LibBLS` (+ `BLS2` point types) | `LibBLS` (+ `BLS2` point types) |
+| Chain hash | `52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971` | `8990e7a9aaed2ffed73dbd7092123d6f289930540d7651336225dc172e51b2ce` |
+| Genesis / Period | `1692803367` / `3s` | `1595431050` / `30s` |
+| Message digest | `sha256(uint64(round))` | `sha256(previous_signature \|\| uint64(round))` |
+| Signature bytes accepted | `48` (compressed G1) / `96` (uncompressed G1) | `96` (compressed G2) / `192` (uncompressed G2) |
+| Signature / Public key group | G1 / G2 | G2 / G1 |
+| Round 1 note | Supported | Round 1 exists on the schedule (`roundTimestamp(1) == GENESIS_TIMESTAMP`), but `verify*` only accepts rounds `>= 2` (`previousSignature` must be 96 bytes; round 1 used a 32-byte genesis seed) |
+
+- Use **Quicknet** for most new integrations (faster 3s cadence, simpler `round + signature` input, cheaper G1 verification).
+- Use **Default** only when you specifically need the chained scheme (`previous_signature` linked into the digest).
 
 ---
 
-## Practical integration notes
+## Offchain fetch & decompression pattern
 
-### Integrating Quicknet
+To save onchain decompression gas (and validate untrusted drand API responses before submitting a transaction), use this offchain flow:
 
-1. Fetch round and signature from the Quicknet API.
-2. Call `verify(round, sig)` with either compressed (48-byte) or uncompressed (96-byte) signature.
-3. Use `decompressSignature(...)` offchain only if you explicitly need uncompressed bytes.
-4. Or pass raw API JSON directly to `verifyAPI(apiResponse)` for simpler integration (with extra gas for JSON parsing).
-5. Use `safeVerify` to return `false` for signature-decoding or precompile failures. Callers must still supply enough gas for verification, and callers that must continue executing after a failed check should pass a caller-side gas limit (`oracle.safeVerify{gas: ...}(...)`) because an on-curve point outside the G1 subgroup fails inside `BLS12_PAIRING_CHECK` and consumes all forwarded gas per EIP-2537.
-6. Use `verifyNormalized(round, sig)` when you need consistent randomness outputs across compressed/uncompressed signature representations.
-
-For linked Quicknet verification, call `DrandVerifierQuicknetLib.verifyCanonical(round, sig)` and use its internal `scopedHash(normalized)` only after successful verification. Linked `verifyNormalized` scopes its output to the consuming contract and current chain, not the library address. Ordinary calls to `DrandOracleQuicknet.verifyNormalized` scope the output to the oracle instead.
-
-`safeVerify` and `verifyAPI` remain oracle entrypoints. The linked library provides verification and JSON decoding separately, malformed inputs can still revert. It does not assume that the consumer exposes a callable `verify` function.
-
-### Integrating Default network
-
-1. Fetch `round`, `signature`, and `previous_signature` from the Default chain API.
-2. Pass `previous_signature` exactly as 96-byte compressed bytes (rounds `>= 2`; round 1's historical 32-byte genesis seed is not supported).
-3. Call `verify(round, previousSignature, sig)` with either compressed (96-byte) or uncompressed (192-byte) signature.
-4. `decompressSignature(...)` can be used offchain when you need uncompressed form.
-5. Or pass raw API JSON directly to `verifyAPI(apiResponse)` for simpler integration (with extra gas for JSON parsing).
-6. Use `safeVerify` to return `false` for signature-decoding or precompile failures. Callers must still supply enough gas for verification, and callers that must continue executing after a failed check should pass a caller-side gas limit (`oracle.safeVerify{gas: ...}(...)`) because an on-curve point outside the G2 subgroup fails inside `BLS12_PAIRING_CHECK` and consumes all forwarded gas per EIP-2537.
-7. Use `verifyNormalized(round, previousSignature, sig)` when you need consistent randomness outputs across compressed/uncompressed signature representations.
-
-For linked Default verification, call `DrandVerifierDefaultLib.verifyCanonical(round, previousSignature, sig)` and use its internal `scopedHash(normalized)` only after successful verification. Linked `verifyNormalized` scopes its output to the consuming contract and current chain, not the library address. Ordinary calls to `DrandOracleDefault.verifyNormalized` scope the output to the oracle instead.
-
-If `previous_signature` is omitted, malformed, or from the wrong round, verification fails by design.
+1. Pin the network `/info` metadata (`chain_hash`, `public_key`, `period`, `genesis_time`, `scheme`) and fetch round `r` with multi-endpoint fallback (`api.drand.sh`, `api2.drand.sh`, etc.).
+2. Validate the returned `round === expectedRound` (within JS safe-integer range) and hex format.
+3. Run a single `eth_call` against your pinned verifier/oracle:
+   - Quicknet: `verifyCanonical(round, compressedSig)`
+   - Default: `verifyCanonical(round, previousSignature, compressedSig)`
+   - Authenticates the beacon against the onchain verifier's pinned public key.
+   - Returns `(true, normalizedRoundHash, canonicalUncompressedSig)` — giving both the 96-byte (Quicknet) / 192-byte (Default) uncompressed signature for cheaper onchain submission and the `normalizedRoundHash` for offchain outcome prediction.
+4. Keep RPC/deployment errors separate from drand HTTP endpoint fallback errors so a broken RPC doesn't silently loop across drand endpoints.
 
 ---
 
-## APIs
+## Security & operational caveats
 
-Both networks reject parsed rounds above `type(uint64).max`: `decodeAPIResponse` reports decoding failure and `verifyAPI` returns `false`. JSON parsing or conversion to `uint256` can still revert.
-
-### `DrandVerifierQuicknetLib`
-
-- External verification: `verify`, `verifyCanonical`, `verifyNormalized`.
-- External helpers: `decompressSignature`, `decodeAPIResponse`, `roundMessageHash`, `deriveDrandRequest`.
-- External metadata getters: `DST`, `DRAND_API_REQUEST`, `PERIOD_SECONDS`, `GENESIS_TIMESTAMP`, `COMPRESSED_G1_SIG_LENGTH`, `UNCOMPRESSED_G1_SIG_LENGTH`, `PUBLIC_KEY`.
-- Internal helper: `scopedHash(bytes32 normalized) -> bytes32`.
-
-### `DrandVerifierDefaultLib`
-
-- External verification: `verify`, `verifyCanonical`, `verifyNormalized`.
-- External helpers: `decompressSignature`, `decodeAPIResponse`, `roundMessageHash`, `deriveDrandRequest`.
-- External metadata getters: `DST`, `DRAND_API_REQUEST`, `PERIOD_SECONDS`, `GENESIS_TIMESTAMP`, `COMPRESSED_G2_SIG_LENGTH`, `UNCOMPRESSED_G2_SIG_LENGTH`, `PUBLIC_KEY`.
-- Internal helper: `scopedHash(bytes32 normalized) -> bytes32`.
-
-Verification return values match the internal implementations. `verifyCanonical` returns `(verified, normalizedRoundHash, canonicalSignature)`. Failed verification returns zero/empty values. `scopedHash` only hashes its input, it does not verify a signature.
-
-### `DrandOracleQuicknet`
-
-- `roundMessageHash(uint64 round) -> bytes32`
-- `deriveDrandRequest(uint64 round) -> string`
-- `verify(uint64 round, bytes sig) -> bool`
-- `safeVerify(uint64 round, bytes sig) -> bool`
-- `verifyAPI(string apiResponse) -> bool`
-- `verifyNormalized(uint64 round, bytes sig) -> (bool verified, bytes32 normalizedRoundHash, bytes32 chainScopedHash)`
-- `verifyCanonical(uint64 round, bytes sig) -> (bool verified, bytes32 normalizedRoundHash, bytes canonicalSignature)`
-- `decompressSignature(bytes compressedSig) -> bytes`
-- constants/metadata: `DST`, `DRAND_API_REQUEST`, `PERIOD_SECONDS`, `GENESIS_TIMESTAMP`, `COMPRESSED_G1_SIG_LENGTH`, `UNCOMPRESSED_G1_SIG_LENGTH`, `PUBLIC_KEY`
-
-### `DrandOracleDefault`
-
-- `roundMessageHash(uint64 round, bytes previousSignature) -> bytes32`
-- `deriveDrandRequest(uint64 round) -> string`
-- `verify(uint64 round, bytes previousSignature, bytes signature) -> bool`
-- `safeVerify(uint64 round, bytes previousSignature, bytes signature) -> bool`
-- `verifyAPI(string apiResponse) -> bool`
-- `verifyNormalized(uint64 round, bytes previousSignature, bytes signature) -> (bool verified, bytes32 normalizedRoundHash, bytes32 chainScopedHash)`
-- `verifyCanonical(uint64 round, bytes previousSignature, bytes signature) -> (bool verified, bytes32 normalizedRoundHash, bytes canonicalSignature)`
-- `decompressSignature(bytes compressedSig) -> bytes`
-- constants/metadata: `DST`, `DRAND_API_REQUEST`, `PERIOD_SECONDS`, `GENESIS_TIMESTAMP`, `COMPRESSED_G2_SIG_LENGTH`, `UNCOMPRESSED_G2_SIG_LENGTH`, `PUBLIC_KEY`
+- **Stateless verifiers only:** Neither the libraries nor the oracle contracts track freshness or prevent replay. Consuming contracts must commit to a future round before reveal, freeze outcome-relevant inputs, and enforce replay/expiry policy.
+- **Schedule helpers & clock lag (`v2`):** `nextRoundAfter(block.timestamp)` returns the first scheduled round strictly after `block.timestamp`. On chains where `block.timestamp` lags wall-clock UTC (especially on Quicknet's 3-second period), that round may already be published offchain. Choose lookahead against your target chain's timestamp lag and inclusion assumptions, and note that a scheduled publication timestamp does not guarantee drand liveness/availability.
+- **`chainScopedHash` is NOT session-scoped:** `verifyNormalized` returns:
+  - `normalizedRoundHash = keccak256(canonicalSignaturePoint || round)`
+  - `chainScopedHash = keccak256(DOMAIN_SEPARATOR || normalizedRoundHash || address(this) || block.chainid)`
+  Two sessions or requests sharing one beacon on the same contract receive the **identical** `chainScopedHash`. Multi-session protocols should derive session/request-bound seeds from `normalizedRoundHash` (binding `block.chainid`, `address(this)`, session/request IDs, and committed terms).
+- **`verifyAPI` caveats:** `DrandOracle*.verifyAPI(json)` authenticates the `round` **embedded inside the untrusted JSON payload**, not a caller-supplied expected round, and malformed JSON or invalid numeric fields can revert inside `JSONParserLib` before proof verification is reached.
+- **EIP-2537 non-subgroup gas burn:** Canonical and on-curve pre-checks reject infinity, coordinates `>= p`, and off-curve points cheaply before pairing, but an on-curve point outside the prime-order subgroup still fails inside EIP-2537 `BLS12_PAIRING_CHECK` and consumes all gas forwarded to that precompile call (and maps to `false`). Callers that must continue executing after a failed check should bound the verification call with a caller-side gas limit (e.g., `oracle.safeVerify{gas: ...}(...)`).
+- **Pectra/Prague precompile requirement:** Both networks require EIP-2537 BLS12-381 precompiles (`0x0b`, `0x0d`, `0x0f`, `0x10`, `0x11`). These verifiers do not implement drand's BN254 `evmnet` scheme.
 
 ---
 
-## Test strategy
+## Testing & verification
 
-Install [Foundry](https://getfoundry.sh/introduction/installation), Python 3, and `curl`. From the repository root, initialize dependencies and run the checks:
+Install [Foundry](https://getfoundry.sh/introduction/installation), Python 3, and `curl`. From the repository root:
 
 ```bash
 git submodule update --init --recursive
@@ -205,7 +149,7 @@ forge build --sizes
 forge test -vv
 ```
 
-To also run the live FFI tests (which call `curl` and `py_ecc` in Python):
+Run live FFI tests (uses `curl` and `py_ecc`):
 
 ```bash
 python3 -m venv .venv
@@ -214,95 +158,33 @@ python3 -m pip install py-ecc
 FOUNDRY_PROFILE=ffi forge test -vv
 ```
 
-Coverage includes:
+Run `0.8.27` floor-compiler smoke checks locally (to prove true zero-dependency isolation outside a Git checkout with submodules, follow the isolated non-Git temp-directory procedure in `.github/workflows/test.yml`):
 
-- Known good values
-- Wrong round / wrong previous signature / wrong signature negatives
-- Adversarial malformed/non-canonical/off-curve/infinity input coverage
-- Fuzzing for bit flips and random payloads
-- Live FFI tests against drand APIs (`FOUNDRY_PROFILE=ffi` / `FOUNDRY_PROFILE=ci`)
-- Dedicated LibBLS coverage via harness tests
+```bash
+forge build --skip "test/**" --contracts src/v2/verifiers --use 0.8.27 --evm-version prague
+FOUNDRY_SRC=src/v2 FOUNDRY_TEST=test/v2 forge test --no-match-test "FFI" --use 0.8.27 --evm-version prague -vv
+```
 
----
-
-## FFI note
-
-`foundry.toml` keeps `ffi = false` in `[profile.default]` (skipping `*FFI*` tests for safe offline runs) and enables `ffi = true` only in `[profile.ffi]` and `[profile.ci]` for live tests (`curl` + local `py_ecc` conversion helpers).
+- `foundry.toml` keeps `ffi = false` in `[profile.default]` (skipping `*FFI*` tests for safe offline runs) and enables `ffi = true` only in `[profile.ffi]` and `[profile.ci]`.
+- `.gas-snapshot` is recorded with `forge snapshot --no-match-test "FFI|Fuzz"` for deterministic baselines.
 
 ---
 
-## Operational caveats
+## Dependencies & attribution
 
-- Both oracle contracts are stateless verifiers only (no freshness tracking or replay prevention).
-- Both rely on target-chain support for required BLS12-381 precompiles included in the Pectra hard fork.
-- The Foundry build pins `evm_version = "prague"` with `optimizer = true` (`200` runs) so deployed bytecode remains compatible with Pectra chains and stays well below EIP-170's size limit. Validate required precompiles on your deployment chain.
-- Canonical and on-curve pre-checks reject infinity, coordinates `>= p`, and off-curve points cheaply before pairing, but an on-curve point outside the prime-order subgroup still fails inside EIP-2537 `BLS12_PAIRING_CHECK` and burns all gas forwarded to that precompile call (catching the failure in `safeVerify` does not refund burned gas). Callers that must survive verification failure in the same transaction should bound the call with a caller-side gas limit.
-- `.gas-snapshot` is recorded with `forge snapshot --no-match-test "FFI|Fuzz"` to keep gas baselines deterministic and free of live network / randomized fuzz noise.
-- For state-changing use, caller contracts should define freshness/replay policy explicitly.
-
----
-
-## Normalized randomness outputs
-
-`verify(...)` only answers signature validity. If an app derives randomness directly from raw signature bytes, compressed and uncompressed encodings of the same valid point hash to different values. To avoid that integration footgun, `verifyNormalized(...)` verifies first, then hashes the canonical signature point bytes plus `round`.
-
-Both oracles return:
-- `normalizedRoundHash = keccak256(canonicalSignaturePoint || round)`
-- `chainScopedHash = keccak256(keccak256("DRAND_VERIFIER") || normalizedRoundHash || address(this) || block.chainid)`
-
-This gives one consistent random value (`normalizedRoundHash`) and one chain/contract-scoped value (`chainScopedHash`).
-
-Both Quicknet and Default provide `verifyCanonical(...)`, which decodes the signature once and returns its normalized hash and canonical uncompressed encoding (96 bytes for Quicknet G1, 192 bytes for Default G2) after verification. It reuses verified uncompressed input, or marshals the verified compressed point. `verifyNormalized(...)` uses this helper without changing its hashes or return values. Failed verification returns `(false, bytes32(0), bytes(""))`; malformed compressed encodings can still revert.
-
----
-
-## Why this works technically (and what assumptions you are taking)
-
-### Why BLS threshold signatures make this verifiable onchain
-
-drand nodes collectively produce threshold BLS signatures for each round. Anyone who has the network root-of-trust parameters (public key, period, genesis, scheme) can verify a beacon signature. Onchain, this contract family checks the same signature validity that offchain clients check.
-
-This gives public verifiability without trusting a single node or a private API response. The critical assumption is threshold honesty: drand’s security model states malicious control must stay below threshold for unpredictability; if an attacker controls at least threshold shares, they can derive future chain beacons, while randomness remains unbiasable. Because multiple parties are involved in signing, it is impossible for any single party to influence the final signature.
-
-### drand vs Chainlink VRF vs `block.prevrandao` (practical model differences)
-
-| Dimension | drand (this repo’s model) | Chainlink VRF | `block.prevrandao` |
-|---|---|---|---|
-| Delivery pattern | Public beacon + user/relayer submits | Oracle callback fulfillment | Native block field |
-| Cost shape | Gas for your call + verification, no VRF premium/subscription flow | Gas + VRF premium + callback path, subscription/funding management | Minimal read cost |
-| Influence surface | External threshold network, unpredictability requires < threshold corruption | Validator reorg/re-roll considerations + callback ordering/funding concerns | Proposer has bounded influence per slot (EIP-4399) |
-| Commitment style | Clean when app commits to specific future round before reveal | Request/fulfill lifecycle, asynchronous callback semantics | Must use lookahead/cutoff discipline to reduce predictability/bias risk |
-
-### Integration caveats that matter in production
-
-- If your app uses drand, commit to the target round before reveal and stop accepting user inputs that could be adapted after commitment.
-- Treat validator influence as mostly a **timing/censorship** issue on submission, not direct control of drand beacon value itself.
-- Enforce freshness/replay policy in your stateful consumer contract (these verifier contracts are intentionally stateless).
-- Handle round progression explicitly: drand can stall and later recover, and applications should define behavior for delayed/missed target rounds.
-- Verify chain compatibility up front: this repo’s verifiers use BLS12-381 precompile paths, while drand `evmnet` exists specifically for BN254 EVM-precompile compatibility. These verifiers do not implement drand's `evmnet` scheme.
-
----
-
-## Dependencies
-
-- `lib/bls-solidity` (used for `BLS2.PointG1` / `BLS2.PointG2` structs and raw uncompressed marshal/unmarshal helpers)
-- `lib/forge-std`
-- `lib/solady` (JSON parsing in verifier `verifyAPI(...)` helpers and FFI live tests)
-
----
+- **v2 core (`src/v2/verifiers/*`, `src/v2/utils/*`):** Zero external dependencies. `PointG1`, `PointG2`, `g1Marshal`, `g1Unmarshal`, `g2Marshal`, and `g2Unmarshal` in `src/v2/utils/LibBLSV2.sol` are adapted from [randa-mu/bls-solidity](https://github.com/randa-mu/bls-solidity) under the MIT License (Copyright (c) 2025 Randamu; full license notice preserved in `LibBLSV2.sol`).
+- **v2 optional API/oracles (`src/v2/api/*`, `src/v2/oracles/*`):** `lib/solady` (`JSONParserLib`, `LibString`).
+- **v1 (`src/v1/*`):** `lib/bls-solidity` and `lib/solady`.
+- **Tests:** `lib/forge-std` (and `lib/solady` for JSON/FFI tests).
 
 ## References
 
-- [drand: Why decentralized randomness is important](https://drand.love/about/#why-decentralized-randomness-is-important)
 - [drand developer docs](https://docs.drand.love/developer/)
 - [drand security model](https://docs.drand.love/docs/security-model/)
 - [drand protocol specification](https://docs.drand.love/docs/specification/)
-- [drand timelock encryption](https://docs.drand.love/docs/timelock-encryption/)
-- [Chainlink VRF security considerations](https://docs.chain.link/vrf/v2-5/security)
-- [Chainlink VRF billing](https://docs.chain.link/vrf/v2-5/billing)
-- [EIP-4399 (`PREVRANDAO`)](https://eips.ethereum.org/EIPS/eip-4399)
+- [EIP-2537: Precompile for BLS12-381 curve operations](https://eips.ethereum.org/EIPS/eip-2537)
 - [randa-mu/bls-solidity](https://github.com/randa-mu/bls-solidity)
 
 ## License
 
-VPL
+VPL (with MIT-licensed point struct and raw codec adaptations from `randa-mu/bls-solidity` attributed in `src/v2/utils/LibBLSV2.sol`).

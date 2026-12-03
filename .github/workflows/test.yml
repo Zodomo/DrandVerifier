@@ -12,7 +12,7 @@ env:
 
 jobs:
   check:
-    name: Foundry project
+    name: Foundry project (v1 + v2, solc 0.8.34)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -44,3 +44,48 @@ jobs:
 
       - name: Run Forge tests
         run: forge test -vvv
+
+  v2-compat:
+    name: v2 zero-dependency core & 0.8.27 floor compatibility
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          submodules: false
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Verify v2 core compiles in non-Git directory with zero dependencies (0.8.34 & 0.8.27)
+        run: |
+          CORE_DIR="$RUNNER_TEMP/v2-core"
+          rm -rf "$CORE_DIR"
+          mkdir -p "$CORE_DIR/src/v2/verifiers" "$CORE_DIR/src/v2/utils"
+          cp foundry.toml "$CORE_DIR/"
+          cp src/v2/verifiers/*.sol "$CORE_DIR/src/v2/verifiers/"
+          cp src/v2/utils/LibBLSV2.sol "$CORE_DIR/src/v2/utils/"
+          forge build --root "$CORE_DIR" --contracts src/v2/verifiers --out out-0834 --cache-path cache-0834 --use 0.8.34 --evm-version prague
+          forge build --root "$CORE_DIR" --contracts src/v2/verifiers --out out-0827 --cache-path cache-0827 --use 0.8.27 --evm-version prague
+          test ! -e "$CORE_DIR/lib"
+
+      - name: Checkout forge-std and solady only (no bls-solidity)
+        run: git submodule update --init lib/forge-std lib/solady
+
+      - name: Run v2 non-FFI tests in isolated non-Git workspace on 0.8.27 floor compiler (Prague EVM)
+        env:
+          FOUNDRY_PROFILE: default
+        run: |
+          FLOOR_DIR="$RUNNER_TEMP/v2-floor"
+          rm -rf "$FLOOR_DIR"
+          mkdir -p "$FLOOR_DIR/src" "$FLOOR_DIR/test" "$FLOOR_DIR/lib"
+          cp foundry.toml "$FLOOR_DIR/"
+          cp -R src/v2 "$FLOOR_DIR/src/v2"
+          cp -R test/v2 "$FLOOR_DIR/test/v2"
+          cp -R lib/forge-std "$FLOOR_DIR/lib/forge-std"
+          cp -R lib/solady "$FLOOR_DIR/lib/solady"
+          test ! -e "$FLOOR_DIR/lib/bls-solidity"
+          FOUNDRY_SRC=src/v2 FOUNDRY_TEST=test/v2 forge test --root "$FLOOR_DIR" --no-match-test "FFI" --use 0.8.27 --evm-version prague -vv
+          test ! -e "$FLOOR_DIR/lib/bls-solidity"

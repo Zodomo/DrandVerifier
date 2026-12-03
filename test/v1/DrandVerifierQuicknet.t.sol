@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: VPL
 pragma solidity ^0.8.34;
 
-import {Test} from "../lib/forge-std/src/Test.sol";
-import {JSONParserLib} from "../lib/solady/src/utils/JSONParserLib.sol";
-import {LibString} from "../lib/solady/src/utils/LibString.sol";
+import {Test} from "../../lib/forge-std/src/Test.sol";
+import {JSONParserLib} from "../../lib/solady/src/utils/JSONParserLib.sol";
+import {LibString} from "../../lib/solady/src/utils/LibString.sol";
 
-import {DrandOracleQuicknet} from "../src/oracles/DrandOracleQuicknet.sol";
-import {BLS2} from "../lib/bls-solidity/src/libraries/BLS2.sol";
-import {DrandVerifierQuicknetLib} from "../src/verifiers/DrandVerifierQuicknetLib.sol";
-import {LibBLS} from "../src/utils/LibBLS.sol";
+import {DrandOracleQuicknet} from "../../src/v1/oracles/DrandOracleQuicknet.sol";
+import {IDrandOracleQuicknet} from "../../src/v1/interfaces/IDrandOracleQuicknet.sol";
+import {BLS2} from "../../lib/bls-solidity/src/libraries/BLS2.sol";
+import {DrandVerifierQuicknetLib} from "../../src/v1/verifiers/DrandVerifierQuicknetLib.sol";
+import {LibBLS} from "../../src/v1/utils/LibBLS.sol";
 
 contract QuicknetLinkedConsumer {
     function verifyNormalized(uint64 round, bytes memory sig) external view returns (bool, bytes32, bytes32) {
@@ -119,6 +120,7 @@ contract DrandVerifierQuicknetTest is Test {
         string memory expected =
             "https://api.drand.sh/v2/chains/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/rounds/20791007";
         assertEq(verifier.deriveDrandRequest(ROUND_ONE), expected);
+        assertEq(IDrandOracleQuicknet(address(verifier)).deriveDrandRequest(ROUND_ONE), expected);
     }
 
     function testVerifyAPIAcceptsValidQuicknetJsonPayload() public view {

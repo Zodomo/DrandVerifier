@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: VPL
 pragma solidity ^0.8.34;
 
-import {BLS2} from "../../lib/bls-solidity/src/libraries/BLS2.sol";
+import {BLS2} from "../../../lib/bls-solidity/src/libraries/BLS2.sol";
 import {DrandVerifierDefault} from "./DrandVerifierDefault.sol";
 
 /// @title DrandVerifierDefaultLib
