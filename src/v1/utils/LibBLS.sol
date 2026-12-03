@@ -1,11 +1,40 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.34;
 
+/*
+ * G1 pairing-packet, hash-to-G1/reduction, and RFC 9380 XMD expansion routines
+ * in this library are adapted from randa-mu/bls-solidity (BLS2.sol) under the
+ * MIT License:
+ *
+ * MIT License
+ *
+ * Copyright (c) 2025 Randamu
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
+
 import {BLS2} from "../../../lib/bls-solidity/src/libraries/BLS2.sol";
 
 /// @title LibBLS
 /// @notice Internal BLS12-381 utilities for drand Quicknet and Default network verification.
-/// @dev Provides validated compressed G1/G2 decoding, canonical/on-curve checks, Fp/Fp2 arithmetic helpers,
+/// @dev Provides compressed G1/G2 decoding (checking compressed representation and curve membership,
+///      not prime-order subgroup membership), canonical/on-curve checks, Fp/Fp2 arithmetic helpers,
 ///      RFC 9380 hash-to-curve mapping for G1 and G2, and EIP-2537 pairing-precompile wiring.
 library LibBLS {
     uint256 internal constant COMPRESSED_G1_SIG_LENGTH = 48;
@@ -66,8 +95,10 @@ library LibBLS {
     }
 
     /// @notice Decompresses a compressed BLS12-381 G1 signature into uncompressed form.
-    /// @dev Enforces compression flags, rejects infinity encoding, enforces canonical x < p,
-    ///      and verifies that y^2 == x^3 + 4 (mod p). Reverts for invalid compressed encodings.
+    /// @dev Validates the compressed representation and curve equation (flags, non-infinity, canonical x < p,
+    ///      and y^2 == x^3 + 4 mod p); does not authenticate the signature or check prime-order subgroup membership
+    ///      (use `DrandVerifierQuicknet.verify` or `DrandVerifierQuicknet.verifyCanonical` for that). Invalid
+    ///      encodings revert; on success, returns the finite point in 96-byte uncompressed form.
     /// @param compressedSig The 48-byte compressed G1 signature.
     /// @return The 96-byte uncompressed G1 signature bytes.
     function decompressG1Signature(bytes memory compressedSig) internal view returns (bytes memory) {
@@ -75,7 +106,9 @@ library LibBLS {
     }
 
     /// @notice Decompresses a compressed BLS12-381 G2 signature into uncompressed form.
-    /// @dev Parses compressed bytes into a G2 point, then marshals back to 192-byte encoding.
+    /// @dev Validates the compressed representation and curve equation; does not authenticate the signature or check
+    ///      prime-order subgroup membership (use `DrandVerifierDefault.verify` or `DrandVerifierDefault.verifyCanonical`
+    ///      for that). Invalid encodings revert. On success, returns the finite point in 192-byte uncompressed form.
     /// @param compressedSig The 96-byte compressed G2 signature.
     /// @return The 192-byte uncompressed G2 signature bytes.
     function decompressG2Signature(bytes memory compressedSig) internal view returns (bytes memory) {
@@ -88,7 +121,7 @@ library LibBLS {
     ///      Malformed compressed encodings or precompile errors can revert.
     /// @param signature The G1 signature bytes to verify.
     /// @param pubkey The drand public key in G2 form.
-    /// @param dst The domain separation tag for hash-to-curve.
+    /// @param dst Domain separation tag bytes (1-255 bytes; callers using a longer DST must shorten it as described in RFC 9380 Section 5.3.3).
     /// @param digest The 32-byte message digest to verify.
     /// @return verified True for a valid signature.
     /// @return signaturePoint The decoded G1 signature point (meaningful when verified is true).
@@ -131,7 +164,7 @@ library LibBLS {
     ///      Malformed compressed encodings or precompile errors can revert.
     /// @param signature The G2 signature bytes to verify.
     /// @param pubkey The drand public key in G1 form.
-    /// @param dst The domain separation tag for hash-to-curve.
+    /// @param dst Domain separation tag bytes (1-255 bytes; callers using a longer DST must shorten it as described in RFC 9380 Section 5.3.3).
     /// @param digest The 32-byte message digest to verify (already chained-hashed by caller).
     /// @return verified True for a valid signature.
     /// @return signaturePoint The decoded G2 signature point (meaningful when verified is true).
@@ -163,7 +196,7 @@ library LibBLS {
     ///      Malformed compressed encodings or hash-to-curve precompile errors can revert.
     /// @param signature The signature bytes to verify.
     /// @param pubkey The drand public key in G1 form.
-    /// @param dst The domain separation tag for hash-to-curve.
+    /// @param dst Domain separation tag bytes (1-255 bytes; callers using a longer DST must shorten it as described in RFC 9380 Section 5.3.3).
     /// @param digest The 32-byte message digest to verify (already chained-hashed by caller).
     /// @return True for a valid signature, false when verification fails without reverting.
     function verifyDefaultSignature(
@@ -220,9 +253,12 @@ library LibBLS {
         return BLS2.PointG1(x_hi, x_lo, yHi, yLo);
     }
 
-    /// @notice Unmarshals a compressed G2 point according to drand/EIP-2537-compatible encoding rules.
-    /// @dev Validates compression flags, rejects infinity encoding, enforces canonical field limbs,
-    ///      reconstructs y from curve equation in Fp2, and applies sign-bit lexicographic selection.
+    /// @notice Unmarshals a 96-byte Zcash/IETF/drand compressed G2 point.
+    /// @dev Wire order is `x1 || x0`; the top three bits of the first byte of `x1` hold the flags.
+    ///      Validates compression flags, rejects infinity encoding, enforces canonical field limbs,
+    ///      reconstructs y from the curve equation in Fp2, and applies sign-bit lexicographic selection.
+    ///      Verification converts the decoded point to EIP-2537 order via `_pointG2ToPairingWords`;
+    ///      decompression marshals it to 192-byte drand order via `BLS2.g2Marshal`.
     /// @param m The compressed G2 encoding (must be 96 bytes).
     /// @return The decoded G2 point with x/y limbs.
     function _g2UnmarshalCompressed(bytes memory m) internal view returns (BLS2.PointG2 memory) {
@@ -306,7 +342,7 @@ library LibBLS {
     /// @dev For zero imaginary part, tries real root first and then pure-imaginary root; otherwise
     ///      dispatches to the generic non-zero-imaginary algorithm.
     /// @param z The Fp2 element to root.
-    /// @return y A candidate square root when one exists, otherwise zero.
+    /// @return y Candidate square root; use `y` only when `ok` is true.
     /// @return ok True if a valid square root was found.
     function _fp2Sqrt(Fp2 memory z) internal view returns (Fp2 memory y, bool ok) {
         if (_fpIsZero(z.c1_hi, z.c1_lo)) {
@@ -434,13 +470,13 @@ library LibBLS {
         return _fpSqrt(candHi, candLo);
     }
 
-    /// @notice Checks if an Fp2 element is lexicographically larger than (p-1)/2 under drand sign convention.
-    /// @dev Compares c1 first when non-zero, otherwise compares c0.
+    /// @notice Returns whether an Fp2 element `y` is lexicographically greater than `-y` in `(c1, c0)` order.
+    /// @dev Compares `c1` against `(p - 1) / 2` when `c1 != 0`, otherwise compares `c0` against `(p - 1) / 2`.
     /// @param c1Hi High 128 bits of imaginary limb c1.
     /// @param c1Lo Low 256 bits of imaginary limb c1.
     /// @param c0Hi High 128 bits of real limb c0.
     /// @param c0Lo Low 256 bits of real limb c0.
-    /// @return True if element is considered the "largest" representative.
+    /// @return True if `y` is lexicographically greater than `-y`.
     function _isLexicographicallyLargest(uint128 c1Hi, uint256 c1Lo, uint128 c0Hi, uint256 c0Lo)
         internal
         pure
@@ -519,7 +555,7 @@ library LibBLS {
     }
 
     /// @notice Raises an Fp element to a 1-byte exponent modulo p via MODEXP (0x05).
-    /// @dev Uses expLen = 1 to avoid EIP-2565 / EIP-7883 large-exponent gas penalties.
+    /// @dev Uses a 1-byte exponent; unlike a 48-byte encoding, it stays below the >32-byte EIP-2565/EIP-7883 pricing threshold.
     function _fpPowSmall(uint128 baseHi, uint256 baseLo, uint8 exponent)
         private
         view
@@ -561,8 +597,8 @@ library LibBLS {
     }
 
     /// @notice Computes modular exponentiation in Fp using MODEXP precompile (0x05).
-    /// @dev Packs the 381-bit base and modulus into 48 bytes (and uses a 32-byte or 48-byte exponent)
-    ///      to minimize EIP-2565 / EIP-7883 MODEXP gas costs.
+    /// @dev Encodes the base and modulus in 48 bytes. Encodes the exponent in 32 bytes when `expHi == 0`,
+    ///      otherwise in 48 bytes.
     /// @param baseHi High 128 bits of base.
     /// @param baseLo Low 256 bits of base.
     /// @param expHi High 128 bits of exponent.
@@ -713,7 +749,7 @@ library LibBLS {
         return _fpSubRaw(P_HI, P_LO, aHi, aLo);
     }
 
-    /// @notice Adds two split-limb integers without modular reduction.
+    /// @notice Adds two split-limb integers modulo 2^384 without reducing modulo field prime p.
     /// @param aHi High 128 bits of addend a.
     /// @param aLo Low 256 bits of addend a.
     /// @param bHi High 128 bits of addend b.
@@ -732,7 +768,7 @@ library LibBLS {
         }
     }
 
-    /// @notice Subtracts two split-limb integers without modular reduction.
+    /// @notice Subtracts two split-limb integers modulo 2^384 without reducing modulo field prime p.
     /// @param aHi High 128 bits of minuend a.
     /// @param aLo Low 256 bits of minuend a.
     /// @param bHi High 128 bits of subtrahend b.
@@ -905,7 +941,7 @@ library LibBLS {
     /// @param signature Signature point in G1.
     /// @param pubkey Public key in G2.
     /// @param message Hashed message point in G1.
-    /// @return pairingSuccess True if precompile output equals 1.
+    /// @return pairingSuccess True if the precompile output word is nonzero (`out[0] != 0`).
     /// @return callSuccess True if the precompile call succeeded and returned 32 bytes.
     function _verifySingleG1(BLS2.PointG1 memory signature, BLS2.PointG2 memory pubkey, BLS2.PointG1 memory message)
         internal
@@ -952,7 +988,7 @@ library LibBLS {
     /// @param signature Signature point words in pairing input order.
     /// @param pubkey Public key in G1 form.
     /// @param message Hashed G2 message point words in pairing input order.
-    /// @return pairingSuccess True if precompile output equals 1.
+    /// @return pairingSuccess True if the precompile output word is nonzero (`out[0] != 0`).
     /// @return callSuccess True if the precompile call succeeded and returned 32 bytes.
     function _verifySingleG2(uint256[8] memory signature, BLS2.PointG1 memory pubkey, uint256[8] memory message)
         internal
@@ -995,7 +1031,7 @@ library LibBLS {
     }
 
     /// @notice Hashes a message to a G1 point following RFC 9380 and EIP-2537.
-    /// @param dst Domain separation tag bytes.
+    /// @param dst Domain separation tag bytes (1-255 bytes; callers using a longer DST must shorten it as described in RFC 9380 Section 5.3.3).
     /// @param message Message bytes to hash.
     /// @return out The mapped and summed G1 point.
     function _hashToPointG1(bytes memory dst, bytes memory message) internal view returns (BLS2.PointG1 memory out) {
@@ -1029,7 +1065,7 @@ library LibBLS {
     /// @notice Hashes a message to a G2 point following RFC 9380 and EIP-2537.
     /// @dev Expands message, reduces four Fp limbs mod p, maps twice via BLS12_MAP_FP2_TO_G2,
     ///      and sums both G2 points via BLS12_G2ADD so verification only requires a 2-pair pairing.
-    /// @param dst Domain separation tag bytes.
+    /// @param dst Domain separation tag bytes (1-255 bytes; callers using a longer DST must shorten it as described in RFC 9380 Section 5.3.3).
     /// @param message Message bytes to hash (digest bytes from caller).
     /// @return out Mapped and summed G2 point represented as pairing words.
     function _hashToPointG2(bytes memory dst, bytes memory message) internal view returns (uint256[8] memory out) {
@@ -1087,10 +1123,10 @@ library LibBLS {
             && point.y1_lo == 0 && point.y0_hi == 0 && point.y0_lo == 0;
     }
 
-    /// @notice Reduces a 64-byte limb chunk inside a byte buffer modulo p in-place.
-    /// @dev Builds a MODEXP input for exponent 1 so output is equivalent to value mod p.
-    /// @param input Buffer containing serialized 64-byte field elements.
-    /// @param offset Byte offset where the target 64-byte element starts.
+    /// @notice Reduces a 64-byte big-endian integer chunk inside a byte buffer modulo p in-place.
+    /// @dev Builds a MODEXP input for exponent 1; the selected chunk is replaced in place with its zero-padded remainder modulo `p`.
+    /// @param input Buffer of 64-byte big-endian integers.
+    /// @param offset Byte offset where the target 64-byte chunk starts.
     function _modPInPlace(bytes memory input, uint256 offset) internal view {
         require(offset <= input.length && input.length - offset >= 64, "modp out of bounds");
 

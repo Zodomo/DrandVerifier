@@ -117,28 +117,12 @@ contract LibBLSTest is Test {
         assertEq(q.y_lo, nyLo);
     }
 
-    function testG1UnmarshalCompressedRevertsOnNoSquareRoot() public view {
-        bytes4 errorSelector = bytes4(keccak256("Error(string)"));
-        bytes memory expected = abi.encodeWithSelector(errorSelector, "Invalid G1 point: no square root");
-
-        bool found;
-        for (uint256 x = 0; x < 256 && !found; x++) {
-            bytes memory candidate = new bytes(48);
-            uint128 xHiWithCompressedFlag = 0x80000000000000000000000000000000;
-            assembly {
-                mstore(add(candidate, 0x20), shl(128, xHiWithCompressedFlag))
-                mstore(add(candidate, 0x30), x)
-            }
-
-            (bool success, bytes memory returnData) =
-                address(harness).staticcall(abi.encodeCall(LibBLSHarness.g1UnmarshalCompressed, (candidate)));
-
-            if (!success && keccak256(returnData) == keccak256(expected)) {
-                found = true;
-            }
-        }
-
-        assertTrue(found, "expected at least one x yielding no square root revert");
+    function testG1UnmarshalCompressedRevertsOnNoSquareRoot() public {
+        // x = 1 -> x^3 + 4 = 5, Legendre(5 / p) = -1 (no square root in Fp).
+        bytes memory noSqrtG1 =
+            hex"800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001";
+        vm.expectRevert(bytes("Invalid G1 point: no square root"));
+        harness.g1UnmarshalCompressed(noSqrtG1);
     }
 
     function testIsCanonicalAndOnCurveG1AndG2() public view {
@@ -222,28 +206,12 @@ contract LibBLSTest is Test {
         assertEq(q.y0_lo, ny0Lo);
     }
 
-    function testG2UnmarshalCompressedRevertsOnNoSquareRoot() public view {
-        bytes4 errorSelector = bytes4(keccak256("Error(string)"));
-        bytes memory expected = abi.encodeWithSelector(errorSelector, "Invalid G2 point: no square root");
-
-        bool found;
-        for (uint256 x0 = 0; x0 < 256 && !found; x0++) {
-            bytes memory candidate = new bytes(96);
-            uint128 x1HiWithCompressedFlag = 0x80000000000000000000000000000000;
-            assembly {
-                mstore(add(candidate, 0x20), shl(128, x1HiWithCompressedFlag))
-                mstore(add(candidate, 0x60), x0)
-            }
-
-            (bool success, bytes memory returnData) =
-                address(harness).staticcall(abi.encodeCall(LibBLSHarness.g2UnmarshalCompressed, (candidate)));
-
-            if (!success && keccak256(returnData) == keccak256(expected)) {
-                found = true;
-            }
-        }
-
-        assertTrue(found, "expected at least one x yielding no square root revert");
+    function testG2UnmarshalCompressedRevertsOnNoSquareRoot() public {
+        // x = 0 + 0i -> x^3 + 4(1 + i) = 4 + 4i, N(4 + 4i) = 32, Legendre(32 / p) = -1 (no square root in Fp2).
+        bytes memory noSqrtG2 =
+            hex"800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+        vm.expectRevert(bytes("Invalid G2 point: no square root"));
+        harness.g2UnmarshalCompressed(noSqrtG2);
     }
 
     function testFp2SqrtRealBranch() public view {
@@ -279,7 +247,7 @@ contract LibBLSTest is Test {
         );
     }
 
-    function testFp2SqrtCanReturnFalse() public view {
+    function testFp2SqrtImaginaryNonZeroCanReturnFalse() public view {
         bool found;
         for (uint256 a = 1; a < 64 && !found; a++) {
             for (uint256 b = 1; b < 64 && !found; b++) {
@@ -299,7 +267,7 @@ contract LibBLSTest is Test {
         assertEq(y.c0_lo, 0);
     }
 
-    function testFp2SqrtImaginaryNonZeroCanHitNoY0Branch() public view {
+    function testFp2SqrtImaginaryNonZeroCanHitNoY0BranchWithNonCanonicalInput() public view {
         bool found;
 
         uint128[5] memory his = [uint128(0), uint128(1), uint128(2), P_HI, type(uint128).max];
@@ -317,6 +285,10 @@ contract LibBLSTest is Test {
 
                         (,, bool hasY0) = harness.fp2SqrtRealComponent(his[ai], los[al], tHi, tLo);
                         if (!hasY0) {
+                            assertTrue(
+                                _isNonCanonical(his[ai], los[al]) || _isNonCanonical(his[bi], los[bl]),
+                                "witness must have at least one non-canonical Fp component"
+                            );
                             (, bool ok) = harness.fp2SqrtImaginaryNonZero(his[bi], los[bl], his[ai], los[al]);
                             assertFalse(ok);
                             found = true;
@@ -326,11 +298,11 @@ contract LibBLSTest is Test {
             }
         }
 
-        assertTrue(found, "expected hasY0=false branch to be reachable");
+        assertTrue(found, "expected hasY0=false branch to be reachable for non-canonical input");
     }
 
     function testFp2NormSqrtAndRecoverImaginaryPart() public view {
-        // a=4, b=3 -> norm = sqrt(a^2+b^2) = sqrt(25) = ±5
+        // a=4, b=3 -> N(4 + 3i) = 4^2 + 3^2 = 25; returned t satisfies t^2 = 25 mod p (t = 5 or p - 5).
         (uint128 tHi, uint256 tLo, bool ok) = harness.fp2NormSqrt(0, 4, 0, 3);
         assertTrue(ok);
         (uint128 sqHi, uint256 sqLo) = harness.fpMul(tHi, tLo, tHi, tLo);
@@ -373,8 +345,8 @@ contract LibBLSTest is Test {
         assertEq(sqHi, 0);
         assertEq(sqLo, 4);
 
-        uint256 nonResidue = _findNonResidue();
-        (,, bool nrOk) = harness.fpSqrt(0, nonResidue);
+        // p == 3 (mod 8), so 2 is a quadratic non-residue mod p.
+        (,, bool nrOk) = harness.fpSqrt(0, 2);
         assertFalse(nrOk);
     }
 
@@ -517,7 +489,7 @@ contract LibBLSTest is Test {
         assertTrue(keccak256(abi.encode(a)) != keccak256(abi.encode(c)));
     }
 
-    function testHashToPointG1AndG2RevertOnPrecompileFailureOrEmptyReturnData() public {
+    function testHashToPointG1AndG2RevertOnEmptyMapOrAddReturnData() public {
         bytes memory msgBytes = abi.encodePacked(bytes32(uint256(1)));
 
         vm.mockCall(address(0x10), bytes4(0x00000000), bytes(""));
@@ -593,14 +565,21 @@ contract LibBLSTest is Test {
     function testModPInPlaceReducesChunkToFieldRange() public view {
         bytes memory input = new bytes(256);
 
-        // chunk at offset 64 set to value > p.
+        // chunk at offset 64 set to value p + 1.
         _storeFpAt(input, 64, P_HI, P_LO + 1);
         bytes memory reduced = harness.modPInPlace(input, 64);
 
-        (uint128 outHi, uint256 outLo) = _loadFpAt(reduced, 64);
-        assertTrue(harness.fpLtP(outHi, outLo));
+        // Full 64-byte chunk at offset 64 equals exact (p + 1) mod p == 1 (all 512 bits checked).
+        uint256 reducedWord0;
+        uint256 reducedWord1;
+        assembly {
+            reducedWord0 := mload(add(add(reduced, 0x20), 64))
+            reducedWord1 := mload(add(add(reduced, 0x40), 64))
+        }
+        assertEq(reducedWord0, 0);
+        assertEq(reducedWord1, 1);
 
-        // Other chunks untouched.
+        // Loaded limbs at offset 0 are unchanged.
         (uint128 beforeHi, uint256 beforeLo) = _loadFpAt(input, 0);
         (uint128 afterHi, uint256 afterLo) = _loadFpAt(reduced, 0);
         assertEq(beforeHi, afterHi);
@@ -757,14 +736,8 @@ contract LibBLSTest is Test {
         }
     }
 
-    function _findNonResidue() internal view returns (uint256) {
-        for (uint256 x = 2; x < 256; x++) {
-            (,, bool hasRoot) = harness.fpSqrt(0, x);
-            if (!hasRoot) {
-                return x;
-            }
-        }
-        revert("non-residue not found");
+    function _isNonCanonical(uint128 hi, uint256 lo) internal pure returns (bool) {
+        return hi > P_HI || (hi == P_HI && lo >= P_LO);
     }
 
     function _findReasonWithGasSweep(

@@ -11,8 +11,9 @@ import {JSONParserLib} from "../../../lib/solady/src/utils/JSONParserLib.sol";
 /// @notice Internal verifier library for drand default network (pedersen-bls-chained) BLS12-381 signatures.
 /// @dev drand default network uses signatures on G2, public key on G1, and chained digest:
 ///      sha256(previous_signature || uint64(round) big-endian).
-///      Verification enforces 96-byte compressed `previousSignature` (rounds >= 2; historical round 1
-///      used a 32-byte genesis seed and is intentionally unsupported).
+///      v1 checks only that `previousSig.length == 96` and hashes those bytes verbatim without decoding or
+///      independently verifying the predecessor. Historical round 1 used a 32-byte genesis seed and is rejected
+///      by that 96-byte length check (v1 has no separate numeric `round < 2` guard).
 library DrandVerifierDefault {
     using LibString for uint256;
     using JSONParserLib for *;
@@ -62,8 +63,11 @@ library DrandVerifierDefault {
     }
 
     /// @notice Decompresses a 96-byte compressed BLS12-381 G2 signature to 192-byte uncompressed form.
-    /// @dev Intended for offchain eth_call usage so callers can submit uncompressed signatures to save onchain gas.
-    /// Reverts for invalid compressed encodings.
+    /// @dev Intended for offchain eth_call usage so callers can submit uncompressed signatures to avoid onchain
+    ///      decompression work (compare against the extra 96 bytes of calldata or data-availability cost on the
+    ///      target chain). Validates compressed representation and curve equation only; does not authenticate the
+    ///      signature or check prime-order subgroup membership (use `verify` or `verifyCanonical` for that).
+    ///      Reverts for invalid compressed encodings.
     /// @param compressedSig The compressed signature bytes.
     /// @return The uncompressed signature bytes.
     function decompressSignature(bytes memory compressedSig) internal view returns (bytes memory) {
@@ -72,6 +76,9 @@ library DrandVerifierDefault {
 
     /// @notice Decodes a raw drand default network JSON API response.
     /// @dev Expects a JSON object containing `round`, `previous_signature`, and hex `signature` fields.
+    ///      Malformed JSON, non-uint syntax (negative, fractional, or scientific notation), an integer greater
+    ///      than `type(uint256).max`, or JSON string decoding errors (such as a trailing unpaired high surrogate
+    ///      like `\uD800`) can revert inside `JSONParserLib`.
     function decodeAPIResponse(string memory response)
         internal
         pure
@@ -104,8 +111,12 @@ library DrandVerifierDefault {
     }
 
     /// @notice Verifies a drand default network signature for a round and previous signature.
-    /// @param round The drand round number (rounds >= 2; round 1's 32-byte genesis seed is rejected).
-    /// @param previousSig The 96-byte compressed previous round signature bytes from drand beacon payload.
+    /// @dev Wrong signature or predecessor lengths and failed pairing checks return `false`; malformed
+    ///      allowed-length compressed current signatures or MODEXP/map/add precompile failures can revert.
+    ///      `previousSig` is length-checked (96 bytes) and hashed verbatim into the digest without decoding.
+    /// @param round The drand round number.
+    /// @param previousSig The 96-byte compressed previous round signature bytes from the drand beacon payload
+    ///        (historical round 1's 32-byte genesis seed is rejected by the 96-byte length check).
     /// @param sig The current round signature bytes in compressed (96) or uncompressed (192) G2 form.
     function verify(uint64 round, bytes memory previousSig, bytes memory sig) internal view returns (bool) {
         uint256 signatureLength = sig.length;
@@ -121,8 +132,8 @@ library DrandVerifierDefault {
     }
 
     /// @notice Verifies a signature and returns its normalized round hash and canonical 192-byte encoding.
-    /// @dev Decodes the signature once. Invalid signatures return `(false, 0, "")`;
-    /// malformed compressed encodings can revert.
+    /// @dev Decodes the current signature at most once. Wrong lengths or failed pairing checks return `(false, 0, "")`;
+    ///      malformed allowed-length compressed current signatures or MODEXP/map/add precompile failures can revert.
     function verifyCanonical(uint64 round, bytes memory previousSig, bytes memory sig)
         internal
         view
@@ -148,10 +159,13 @@ library DrandVerifierDefault {
     }
 
     /// @notice Verifies signature and derives encoding-invariant random outputs.
-    /// @dev Returns `(verified, normalizedRoundHash, chainScopedHash)` where:
-    /// - `normalizedRoundHash = keccak256(canonicalG2SignaturePoint || round)`
+    /// @dev Same failure behavior as `verifyCanonical`: returns `(false, bytes32(0), bytes32(0))` on wrong length
+    ///      or failed pairing, while malformed allowed-length compressed current signatures or MODEXP/map/add
+    ///      precompile failures can revert. When `verified` is true:
+    /// - `normalizedRoundHash = keccak256(canonicalSignature || uint64(round))` (192-byte serialized point + 8-byte big-endian round)
     /// - `chainScopedHash = keccak256(DOMAIN_SEPARATOR || normalizedRoundHash || address(this) || block.chainid)`
-    /// Note: `chainScopedHash` is scoped to the consuming contract and chain, not per-session or per-request.
+    /// Note: the same beacon produces the same `chainScopedHash` for the same chain ID and execution-context
+    /// address (`address(this)`), NOT per-session or per-request.
     function verifyNormalized(uint64 round, bytes memory previousSig, bytes memory sig)
         internal
         view
@@ -163,7 +177,7 @@ library DrandVerifierDefault {
         return (true, normalizedRoundHash, scopedHash(normalizedRoundHash));
     }
 
-    /// @notice Scopes an authenticated normalized round hash to the consuming contract and chain.
+    /// @notice Scopes an authenticated normalized round hash to the execution-context address (`address(this)`) and chain ID.
     function scopedHash(bytes32 normalized) internal view returns (bytes32) {
         return keccak256(abi.encodePacked(DOMAIN_SEPARATOR, normalized, address(this), block.chainid));
     }

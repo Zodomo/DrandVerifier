@@ -5,8 +5,9 @@ import {BLS2} from "../../../lib/bls-solidity/src/libraries/BLS2.sol";
 import {DrandVerifierDefault} from "./DrandVerifierDefault.sol";
 
 /// @title DrandVerifierDefaultLib
-/// @notice Linked facade for drand default network verification in the consuming contract's context.
-/// @dev External library calls use DELEGATECALL, scopedHash stays internal to avoid a linked call for hashing.
+/// @notice Linked facade for drand default network verification.
+/// @dev Solidity linked calls use DELEGATECALL (so `address(this)` is the consuming contract; direct `STATICCALL`
+///      uses this library's address). `scopedHash` stays internal to avoid a linked call for hashing.
 library DrandVerifierDefaultLib {
     function verify(uint64 round, bytes memory previousSig, bytes memory sig) external view returns (bool) {
         return DrandVerifierDefault.verify(round, previousSig, sig);

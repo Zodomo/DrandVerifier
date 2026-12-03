@@ -6,8 +6,10 @@ import {LibBLSV2} from "../utils/LibBLSV2.sol";
 /// @title DrandVerifierQuicknetV2
 /// @notice Zero-dependency internal verifier library for drand quicknet BLS12-381 signatures (v2).
 /// @dev Supports compressed G1 (48 bytes) and uncompressed G1 (96 bytes) signatures.
-///      Verification entrypoints return `false` uniformly for all malformed signature encodings
-///      (wrong length, invalid compression flags, infinity, non-canonical coordinates, or off-curve points).
+///      When required precompiles operate normally, verification entrypoints return `false` uniformly for
+///      unsupported rounds (`round == 0`) and malformed signature encodings (wrong length, invalid compression flags,
+///      infinity, non-canonical coordinates, or off-curve points); operational MODEXP/map/add failures revert with
+///      `LibBLSV2.PrecompileFailed`, and pairing failure maps to `false`.
 ///      JSON/URL helpers live separately in `DrandAPIQuicknetV2` so core consumers need zero external dependencies.
 library DrandVerifierQuicknetV2 {
     error InvalidRound();
@@ -25,7 +27,7 @@ library DrandVerifierQuicknetV2 {
     /// @notice Quicknet beacon period in seconds.
     uint64 internal constant PERIOD_SECONDS = 3 seconds;
 
-    /// @notice Quicknet genesis Unix timestamp (round 1 publication time).
+    /// @notice Quicknet genesis Unix timestamp (scheduled time of round 1).
     uint64 internal constant GENESIS_TIMESTAMP = 1692803367;
 
     /// @notice Expected compressed G1 signature length in bytes.
@@ -56,8 +58,8 @@ library DrandVerifierQuicknetV2 {
         return sha256(abi.encodePacked(round));
     }
 
-    /// @notice Returns the latest scheduled quicknet round published at or before `timestamp`.
-    /// @dev Returns `0` (no published round sentinel) when `timestamp < GENESIS_TIMESTAMP`.
+    /// @notice Returns the latest quicknet round scheduled at or before `timestamp`.
+    /// @dev Returns `0` (no scheduled round sentinel) when `timestamp < GENESIS_TIMESTAMP`.
     ///      Reverts with `RoundOverflow` if the computed round exceeds `type(uint64).max`.
     function roundAt(uint256 timestamp) internal pure returns (uint64) {
         if (timestamp < GENESIS_TIMESTAMP) return 0;
@@ -86,9 +88,11 @@ library DrandVerifierQuicknetV2 {
         return uint256(GENESIS_TIMESTAMP) + (uint256(round) - 1) * uint256(PERIOD_SECONDS);
     }
 
-    /// @notice Decompresses a 48-byte compressed BLS12-381 G1 signature to 96-byte uncompressed form.
-    /// @dev Strict helper intended for offchain `eth_call` decompression; reverts with
-    ///      `LibBLSV2.InvalidCompressedG1Signature` on invalid length, flags, infinity, non-canonical x, or off-curve x.
+    /// @notice Decompresses a 48-byte compressed BLS12-381 G1 point to 96-byte uncompressed form.
+    /// @dev Decodes a finite drand G1 point; checks encoding and curve membership, not prime-order subgroup
+    ///      membership or signature validity (checked during pairing). If MODEXP operates normally, invalid
+    ///      encodings revert with `LibBLSV2.InvalidCompressedG1Signature`. A MODEXP failure instead reverts with
+    ///      `LibBLSV2.PrecompileFailed(0x05)`.
     function decompressSignature(bytes memory compressedSig) internal view returns (bytes memory) {
         return LibBLSV2.decompressG1Signature(compressedSig);
     }
@@ -109,8 +113,10 @@ library DrandVerifierQuicknetV2 {
     }
 
     /// @notice Verifies a signature and returns its normalized round hash and canonical 96-byte encoding.
-    /// @dev Decodes the signature once. Unsupported rounds (`round == 0`), invalid signatures, or malformed
-    ///      encodings return `(false, 0, "")`. `false` means not verified, never proved invalid.
+    /// @dev Decodes the signature at most once. When required precompiles operate normally, unsupported rounds (`round == 0`),
+    ///      invalid signatures, or malformed encodings return `(false, 0, "")` (operational MODEXP/map/add failures
+    ///      revert with `LibBLSV2.PrecompileFailed`; pairing failure maps to `false`). `false` means not verified,
+    ///      never proved invalid.
     function verifyCanonical(uint64 round, bytes memory sig) internal view returns (bool, bytes32, bytes memory) {
         if (round == 0) return (false, bytes32(0), bytes(""));
         uint256 signatureLength = sig.length;
@@ -129,11 +135,14 @@ library DrandVerifierQuicknetV2 {
     }
 
     /// @notice Verifies signature and derives encoding-invariant random outputs.
-    /// @dev Returns `(verified, normalizedRoundHash, chainScopedHash)` where:
-    /// - `normalizedRoundHash = keccak256(canonicalG1SignaturePoint || round)`
+    /// @dev On success, returns `(true, normalizedRoundHash, chainScopedHash)` where:
+    /// - `normalizedRoundHash = keccak256(abi.encodePacked(canonicalSignature, round))` (96 uncompressed bytes followed by the 8-byte big-endian round)
     /// - `chainScopedHash = keccak256(DOMAIN_SEPARATOR || normalizedRoundHash || address(this) || block.chainid)`
-    /// Note: `chainScopedHash` is scoped to the consuming contract and chain, NOT per-session or per-request.
-    /// Multi-session applications should derive session-bound seeds from `normalizedRoundHash`.
+    /// If `verifyCanonical` returns `verified == false`, returns `(false, bytes32(0), bytes32(0))` without computing
+    /// `scopedHash(0)`. A revert from `verifyCanonical` propagates.
+    /// Note: the same beacon produces the same `chainScopedHash` for the same chain ID and execution-context
+    /// address (`address(this)`), NOT per-session or per-request. Multi-session applications should derive
+    /// session-bound seeds from `normalizedRoundHash`.
     function verifyNormalized(uint64 round, bytes memory sig) internal view returns (bool, bytes32, bytes32) {
         (bool verified, bytes32 normalizedRoundHash,) = verifyCanonical(round, sig);
         if (!verified) return (false, bytes32(0), bytes32(0));
@@ -141,7 +150,7 @@ library DrandVerifierQuicknetV2 {
         return (true, normalizedRoundHash, scopedHash(normalizedRoundHash));
     }
 
-    /// @notice Scopes an authenticated normalized round hash to the consuming contract and chain.
+    /// @notice Scopes an authenticated normalized round hash to the execution-context address (`address(this)`) and chain ID.
     /// @dev Not session-scoped; derive per-session/request seeds in the consuming contract when sharing beacons.
     function scopedHash(bytes32 normalized) internal view returns (bytes32) {
         return keccak256(abi.encodePacked(DOMAIN_SEPARATOR, normalized, address(this), block.chainid));

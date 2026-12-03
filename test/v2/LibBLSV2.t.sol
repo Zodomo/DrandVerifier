@@ -55,7 +55,7 @@ contract LibBLSV2Test is Test {
         assertEq(g2.y0_lo, 0x9c68ad3602b85d51f45e9601e8221647d7745dba9528c2caff050ce5557224e1);
         assertEq(harness.g2Marshal(g2), DEFAULT_SIG_ONE_UNCOMPRESSED);
 
-        // Verify EIP-2537 pairing word order is (x0, x1, y0, y1).
+        // EIP-2537 component order is x0, x1, y0, y1; each component is encoded high word then low word.
         uint256[8] memory words = harness.pointG2ToPairingWords(g2);
         assertEq(words[0], uint256(g2.x0_hi));
         assertEq(words[1], g2.x0_lo);
@@ -75,7 +75,7 @@ contract LibBLSV2Test is Test {
         harness.g2Unmarshal(hex"1234");
     }
 
-    function testTryG1UnmarshalCompressedReturnsFalseAndStrictReverts() public {
+    function testTryG1UnmarshalCompressedReturnsFalseAndStrictRevertsOnInvalidInputs() public {
         (bool ok, LibBLSV2.PointG1 memory valid) = harness.tryG1UnmarshalCompressed(QUICKNET_SIG_ONE_COMPRESSED);
         assertTrue(ok);
         assertEq(harness.g1Marshal(valid), QUICKNET_SIG_ONE_UNCOMPRESSED);
@@ -110,7 +110,7 @@ contract LibBLSV2Test is Test {
         harness.g1UnmarshalCompressed(nonCanon);
     }
 
-    function testTryG2UnmarshalCompressedReturnsFalseAndStrictReverts() public {
+    function testTryG2UnmarshalCompressedReturnsFalseAndStrictRevertsOnInvalidInputs() public {
         (bool ok, LibBLSV2.PointG2 memory valid) = harness.tryG2UnmarshalCompressed(DEFAULT_SIG_ONE_COMPRESSED);
         assertTrue(ok);
         assertEq(harness.g2Marshal(valid), DEFAULT_SIG_ONE_UNCOMPRESSED);
@@ -299,12 +299,12 @@ contract LibBLSV2Test is Test {
     }
 
     function testExpandMsgKnownAnswerAndBounds() public {
-        // Independent RFC 9380 Section 5.3.1 / py_ecc expand_message_xmd(SHA-256, s_in_bytes=64) vectors.
+        // Custom known answers for RFC 9380 Section 5.3.1 XMD:SHA-256, message "abc", DST "QUUX-V01-CS02-with-expander".
         bytes memory expected128 =
             hex"fe994ec51bdaa821598047b3121c149b364b178606d5e72bfbb713933acc29c186f316baecf7ea22212f2496ef3f785a27e84a40d8b299cec56032763eceeff4c61bd1fe65ed81decafff4a31d0198619c0aa0c6c51fca15520789925e813dcfd318b542f8799441271f4db9ee3b8092a7a2e8d5b75b73e28fb1ab6b4573c192";
         assertEq(harness.expandMsg(bytes("QUUX-V01-CS02-with-expander"), bytes("abc"), 128), expected128);
 
-        // Non-32-byte-aligned output length (final block written via single mstore into allocated buffer).
+        // 48-byte output exercises a partial final block.
         bytes memory expected48 =
             hex"0650f8e8c54f281058ee23ae101a985a6f5cbc1a34d57fd00018dfa3a50beb9454bff2ad603e02929c668358d0e0e63d";
         assertEq(harness.expandMsg(bytes("QUUX-V01-CS02-with-expander"), bytes("abc"), 48), expected48);
@@ -362,7 +362,7 @@ contract LibBLSV2Test is Test {
         vm.expectRevert(bytes("modp out of bounds"));
         harness.modPInPlace(buf64, type(uint256).max);
 
-        // MODEXP precompile failure reverts PrecompileFailed(0x05) in both _modPInPlace (64B) and _fpModExp (48B).
+        // A successful MODEXP call with short return data causes PrecompileFailed(0x05): 63/64 bytes for _modPInPlace, 47/48 for _fpModExp.
         vm.mockCall(address(0x05), bytes(""), new bytes(63));
         vm.expectRevert(abi.encodeWithSelector(LibBLSV2.PrecompileFailed.selector, uint8(0x05)));
         harness.modPInPlace(buf64, 0);
@@ -379,11 +379,11 @@ contract LibBLSV2Test is Test {
         public
         view
     {
-        // Map arbitrary inputs into canonical Fp (< p) while exercising full 381-bit range and both parities.
+        // Reduction permits the full field range [0, p) and either parity.
         (uint128 aHi, uint256 aLo) = _reduceToFp(rawAHi, rawALo);
         (uint128 bHi, uint256 bLo) = _reduceToFp(rawBHi, rawBLo);
 
-        // _fpDiv2Mod inverse of doubling on both even and odd residues.
+        // Checks double(half(a)) == a for the sampled a.
         {
             (uint128 halfHi, uint256 halfLo) = harness.fpDiv2Mod(aHi, aLo);
             (uint128 doubledHi, uint256 doubledLo) = harness.fpAddMod(halfHi, halfLo, halfHi, halfLo);

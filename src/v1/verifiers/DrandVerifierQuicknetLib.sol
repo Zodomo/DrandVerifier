@@ -5,8 +5,9 @@ import {BLS2} from "../../../lib/bls-solidity/src/libraries/BLS2.sol";
 import {DrandVerifierQuicknet} from "./DrandVerifierQuicknet.sol";
 
 /// @title DrandVerifierQuicknetLib
-/// @notice Linked facade for drand quicknet verification in the consuming contract's context.
-/// @dev External library calls use DELEGATECALL, scopedHash stays internal to avoid a linked call for hashing.
+/// @notice Linked facade for drand quicknet verification.
+/// @dev Solidity linked calls use DELEGATECALL (so `address(this)` is the consuming contract; direct `STATICCALL`
+///      uses this library's address). `scopedHash` stays internal to avoid a linked call for hashing.
 library DrandVerifierQuicknetLib {
     function verify(uint64 round, bytes memory sig) external view returns (bool) {
         return DrandVerifierQuicknet.verify(round, sig);

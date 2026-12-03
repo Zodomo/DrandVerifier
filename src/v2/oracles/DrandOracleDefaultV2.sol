@@ -10,8 +10,8 @@ import {DrandAPIDefaultV2} from "../api/DrandAPIDefaultV2.sol";
 /// @notice Deployable standalone oracle contract for drand default network verification (v2).
 /// @dev Combines core verification from `DrandVerifierDefaultV2` with optional JSON/URL helpers
 ///      from `DrandAPIDefaultV2`. Callers wanting read-only `STATICCALL` isolation and `normalizedRoundHash`
-///      can call this contract directly; note that `verifyNormalized`'s `chainScopedHash` is scoped to this
-///      oracle's address, not the caller.
+///      can call this contract directly; when `verified` is true, `verifyNormalized`'s `chainScopedHash` is
+///      scoped to this oracle's address, not the caller.
 ///      Failure semantics: a `false` return from any `verify*` or `safeVerify` entrypoint means this call
 ///      did not verify the proof — it is NOT proof that the beacon is invalid. Do not slash, forfeit, or
 ///      settle against a party on `false` alone.
@@ -63,12 +63,13 @@ contract DrandOracleDefaultV2 is IDrandOracleDefaultV2 {
         return DrandVerifierDefaultV2.verify(round, previousSignature, signature);
     }
 
-    /// @notice Non-reverting wrapper around `verify` that also catches operational precompile failures.
-    /// @dev Invalid proof encodings (compressed or uncompressed) already return `false` in `verify`.
-    ///      On-curve points outside the prime-order G2 subgroup still reach `BLS12_PAIRING_CHECK`, which
-    ///      consumes all forwarded gas on error per EIP-2537. Callers that must continue executing after
-    ///      failure should combine an explicit caller-side gas cap with a caller-side `try/catch` (or checked
-    ///      low-level call) and treat any revert the same as `false` ("not verified", never "proved invalid").
+    /// @notice Returns `false` if the external self-call to `verify` fails and this wrapper has enough gas to return.
+    /// @dev When precompiles operate normally, `verify` returns `false` for malformed current-signature encodings
+    ///      or a predecessor of the wrong length. It does not decode the predecessor. On-curve points outside the
+    ///      prime-order G2 subgroup still reach `BLS12_PAIRING_CHECK`, which consumes all forwarded gas on error
+    ///      per EIP-2537. Callers that must continue executing after failure should combine an explicit caller-side
+    ///      gas cap with a caller-side `try/catch` (or checked low-level call) and treat any revert the same as
+    ///      `false` ("not verified", never "proved invalid").
     function safeVerify(uint64 round, bytes calldata previousSignature, bytes calldata signature)
         external
         view
@@ -91,10 +92,12 @@ contract DrandOracleDefaultV2 is IDrandOracleDefaultV2 {
     /// @notice Decodes and verifies a raw drand default network JSON API payload for `expectedRound`.
     /// @dev Rejects unsupported `expectedRound` (`< 2`) and responses exceeding 4 KiB (`MAX_API_RESPONSE_BYTES`)
     ///      before copying calldata to memory or invoking `JSONParserLib`. Requires the parsed JSON `round`
-    ///      to match `expectedRound` and validates hex lengths before decoding hex.
+    ///      to match `expectedRound` and validates hex-string lengths before decoding hex.
     ///      Follows Solady `JSONParserLib.at` duplicate-key semantics (for identically spelled raw keys, the
-    ///      last occurrence wins). Malformed JSON, non-uint numeric syntax, or operational precompile failures
-    ///      can revert. `false` means not verified, never proved invalid.
+    ///      last occurrence wins). Malformed JSON, failed unsigned-integer conversion (non-uint syntax or
+    ///      integers exceeding `type(uint256).max`), string unescaping errors (for example, `\uD800` at the end
+    ///      of a signature string), or operational precompile failures can revert.
+    ///      `false` means not verified, never proved invalid.
     function verifyAPI(uint64 expectedRound, string calldata response)
         public
         view
@@ -112,8 +115,8 @@ contract DrandOracleDefaultV2 is IDrandOracleDefaultV2 {
     }
 
     /// @notice Verifies signature and derives encoding-invariant random outputs.
-    /// @dev `chainScopedHash` is scoped to this oracle contract (`address(this)`) and `block.chainid`,
-    ///      not to an external caller or application session/request.
+    /// @dev On success, `chainScopedHash` binds `block.chainid` and `address(this)`: this oracle on a direct call,
+    ///      or the delegating contract on a `DELEGATECALL`. It does not bind a session or request.
     function verifyNormalized(uint64 round, bytes calldata previousSignature, bytes calldata signature)
         public
         view

@@ -93,7 +93,7 @@ contract DrandVerifierQuicknetV2Test is Test {
     bytes internal constant SIG_ONE_UNCOMPRESSED_NEGATED =
         hex"0d2c8bbc37170dbacc5e280a21d4e195cff5f32a19fd6a58633fa4e4670478b5fb39bc13dd8f8c4372c5a76191198ac511dd12b30334a6399bb5dfc9f56da7333b92a740824e91e60afc2defecbfe37507199bc23d288a2760be3b42301feb0a";
 
-    // Independently verified off-curve compressed G1 point: x = 1 -> x^3 + 4 = 5, Legendre(5 / p) = -1.
+    // Independently verified invalid compressed G1 encoding: x = 1 has no corresponding y (x^3 + 4 = 5, Legendre(5 / p) = -1).
     bytes internal constant OFF_CURVE_G1_COMPRESSED =
         hex"800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001";
 
@@ -169,18 +169,22 @@ contract DrandVerifierQuicknetV2Test is Test {
     }
 
     function testRoundZeroRejectsBeforeCryptoWork() public {
-        // Mock SHA-256 (0x02) and MODEXP/G1ADD/MAP precompiles to revert, and assert zero pairing (0x0f) calls,
-        // so reaching any cryptographic step would fail the test.
+        // Mock SHA-256 (0x02), MODEXP (0x05), G1ADD (0x0b), and MAP (0x10) to revert, and
+        // assert zero calls to all five cryptographic precompiles (including PAIRING 0x0f).
         vm.mockCallRevert(address(0x02), bytes(""), bytes("sha256 should not be called"));
         vm.mockCallRevert(address(0x05), bytes(""), bytes("modexp should not be called"));
         vm.mockCallRevert(address(0x0b), bytes(""), bytes("g1add should not be called"));
         vm.mockCallRevert(address(0x10), bytes(""), bytes("map should not be called"));
+        vm.expectCall(address(0x02), bytes(""), 0);
+        vm.expectCall(address(0x05), bytes(""), 0);
+        vm.expectCall(address(0x0b), bytes(""), 0);
+        vm.expectCall(address(0x10), bytes(""), 0);
         vm.expectCall(address(0x0f), bytes(""), 0);
 
         assertFalse(verifier.verify(0, SIG_ONE_COMPRESSED));
         assertFalse(verifier.verify(0, SIG_ONE_UNCOMPRESSED));
 
-        // Prove safeVerify rejects round == 0 before making its internal `this.verify` self-call.
+        // Prove safeVerify rejects round == 0 before making its external self-call to verify.
         vm.expectCall(address(verifier), abi.encodeWithSelector(DrandOracleQuicknetV2.verify.selector), 0);
         assertFalse(verifier.safeVerify(0, SIG_ONE_COMPRESSED));
 
@@ -264,7 +268,7 @@ contract DrandVerifierQuicknetV2Test is Test {
     }
 
     function testPublicFacadesRejectPerCoordinateNonCanonicalSignFlipAndOffCurve() public {
-        // 1. Uncompressed x >= p and y >= p (both p and p + 1) reject BEFORE the first MODEXP square.
+        // 1. Set x or y independently to p and p + 1; each case returns false with MODEXP mocked to revert.
         vm.mockCallRevert(address(0x05), bytes(""), bytes("modexp should not run for >= p"));
         uint256[2] memory offsets = [uint256(0x20), uint256(0x50)];
         uint256[2] memory badLos = [FIELD_P_LO, FIELD_P_LO + 1];
@@ -293,7 +297,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         }
         vm.clearMockedCalls();
 
-        // 2. Compressed sign-bit flip on valid nonzero signature: decompresses to exact independently computed (x, p - y), fails pairing.
+        // 2. Compressed sign-bit flip on valid nonzero signature: decompresses to exact independently computed (x, p - y), verification returns false.
         bytes memory flippedSign = bytes(SIG_ONE_COMPRESSED);
         flippedSign[0] = bytes1(uint8(flippedSign[0]) ^ 0x20);
         assertEq(verifier.decompressSignature(flippedSign), SIG_ONE_UNCOMPRESSED_NEGATED);
@@ -330,7 +334,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         }
     }
 
-    function testVerifyReturnsFalseWithoutRevertingOnAllMalformedCompressedEncodings() public view {
+    function testVerifyReturnsFalseWithoutRevertingOnRepresentativeInvalidCompressedInputs() public view {
         // 1. Missing compression flag (including 48 zero bytes).
         bytes memory zeros = new bytes(48);
         assertFalse(verifier.verify(ROUND_ONE, zeros));
@@ -384,10 +388,10 @@ contract DrandVerifierQuicknetV2Test is Test {
             assertEq(scoped, bytes32(0));
         }
 
-        // 5. Independently verified off-curve compressed x = 1 (x^3 + 4 = 5 is a quadratic non-residue mod p).
+        // 5. Independently verified invalid compressed G1 encoding: x = 1 has no corresponding y (x^3 + 4 = 5 is a quadratic non-residue mod p).
         gasBefore = gasleft();
         assertFalse(verifier.verify(ROUND_ONE, OFF_CURVE_G1_COMPRESSED));
-        assertLt(gasBefore - gasleft(), 60_000, "off-curve compressed should reject cheaply");
+        assertLt(gasBefore - gasleft(), 60_000, "invalid compressed encoding should reject cheaply");
         {
             (bool ok, bytes32 norm, bytes memory canon) = linked.verifyCanonical(ROUND_ONE, OFF_CURVE_G1_COMPRESSED);
             assertFalse(ok);
@@ -396,11 +400,11 @@ contract DrandVerifierQuicknetV2Test is Test {
         }
     }
 
-    function testOversizedWrongLengthCalldataRejectsBeforeMemoryCopy() public {
+    function testOversizedArgumentRejectedBeforeFullCopy() public {
         bytes memory oversized = new bytes(65_536);
 
-        // Standalone oracle external boundaries reject 64 KiB wrong-length calldata within 8,000 gas
-        // (an unguarded calldata-to-memory copy of 64 KiB exhausts 8,000 gas on Prague).
+        // Standalone oracle external boundaries reject a 64 KiB argument with 8,000 gas forwarded
+        // (an unguarded full calldata-to-memory copy of 64 KiB exhausts 8,000 gas on Prague).
         assertFalse(verifier.verify{gas: 8_000}(ROUND_ONE, oversized));
         assertFalse(verifier.safeVerify{gas: 8_000}(ROUND_ONE, oversized));
 
@@ -417,7 +421,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         vm.expectRevert(LibBLSV2.InvalidCompressedG1Signature.selector);
         verifier.decompressSignature{gas: 8_000}(oversized);
 
-        // Linked library external boundaries reject 64 KiB wrong-length calldata directly within 8,000 gas.
+        // Linked library external boundaries reject a 64 KiB argument with 8,000 gas forwarded.
         IDrandVerifierQuicknetV2 libIface = IDrandVerifierQuicknetV2(address(DrandVerifierQuicknetLibV2));
         assertFalse(libIface.verify{gas: 8_000}(ROUND_ONE, oversized));
 
@@ -469,7 +473,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         assertEq(linked.nextRoundAfter(0), 1);
         assertEq(linked.nextRoundAfter(QUICKNET_GENESIS_TIMESTAMP - 1), 1);
 
-        // At genesis (round 1 published).
+        // At genesis, round 1 is scheduled.
         assertEq(linked.roundAt(QUICKNET_GENESIS_TIMESTAMP), 1);
         assertEq(linked.nextRoundAfter(QUICKNET_GENESIS_TIMESTAMP), 2);
         assertEq(linked.roundTimestamp(1), QUICKNET_GENESIS_TIMESTAMP);
@@ -481,7 +485,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         assertEq(linked.nextRoundAfter(QUICKNET_GENESIS_TIMESTAMP + 3), 3);
         assertEq(linked.roundTimestamp(2), QUICKNET_GENESIS_TIMESTAMP + 3);
 
-        // Round 0 reverts strictly.
+        // roundTimestamp(0) reverts with InvalidRound.
         vm.expectRevert(DrandVerifierQuicknetV2.InvalidRound.selector);
         linked.roundTimestamp(0);
 
@@ -543,7 +547,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         assertEq(DrandVerifierQuicknetLibV2.DOMAIN_SEPARATOR, DOMAIN_SEPARATOR);
     }
 
-    function testLinkedVerificationScopesHashesToEachConsumer() public {
+    function testLinkedVerificationSharesNormalizedHashAndScopesChainHashPerConsumer() public {
         QuicknetLinkedConsumerV2 first = new QuicknetLinkedConsumerV2();
         QuicknetLinkedConsumerV2 second = new QuicknetLinkedConsumerV2();
 
@@ -575,7 +579,7 @@ contract DrandVerifierQuicknetV2Test is Test {
             string.concat('{"round":20791007,"signature":"', SIG_ONE_COMPRESSED_HEX_UPPER, '"}');
         string memory validUncompressedJson =
             string.concat('{"round":20791007,"signature":"', SIG_ONE_UNCOMPRESSED_HEX, '"}');
-        string memory validRound1Json =
+        string memory validRound20791008Json =
             string.concat('{"round":20791008,"signature":"', SIG_VECTOR_1_COMPRESSED_HEX, '"}');
 
         // Matching round across compressed, uppercase, and uncompressed payloads.
@@ -597,7 +601,7 @@ contract DrandVerifierQuicknetV2Test is Test {
 
         // Valid beacon for a DIFFERENT round must be rejected when bound to expectedRound.
         {
-            (bool ok, bytes32 norm) = verifier.verifyAPI(ROUND_ONE, validRound1Json);
+            (bool ok, bytes32 norm) = verifier.verifyAPI(ROUND_ONE, validRound20791008Json);
             assertFalse(ok);
             assertEq(norm, bytes32(0));
         }
@@ -659,7 +663,7 @@ contract DrandVerifierQuicknetV2Test is Test {
             assertEq(norm, bytes32(0));
         }
 
-        // decodeAPIResponse round bounds and hex length pre-checks.
+        // Unbound decoder: maximum uint64, zero, and overflow.
         {
             string memory maxRoundJson =
                 string.concat('{"round":18446744073709551615,"signature":"', SIG_ONE_COMPRESSED_HEX, '"}');
@@ -686,7 +690,7 @@ contract DrandVerifierQuicknetV2Test is Test {
             assertEq(overflowSig.length, 0);
         }
 
-        // Direct decoder hex-length guard checks (isolate pre-decode length check from binary verifier).
+        // Round-bound decoder rejects wrong-length signature hex strings without invoking the binary verifier.
         {
             (bool okShort, bytes memory sigShort) =
                 DrandAPIQuicknetV2.decodeAPIResponseForRound(ROUND_ONE, '{"round":20791007,"signature":"00"}');
@@ -708,7 +712,7 @@ contract DrandVerifierQuicknetV2Test is Test {
             assertEq(sig194.length, 0);
         }
 
-        // Wrong decoded hex lengths, non-hex chars, missing fields, mistyped fields, non-object root.
+        // Wrong hex-string lengths, non-hex chars, missing fields, mistyped fields, non-object root.
         {
             (bool ok, bytes32 norm) = verifier.verifyAPI(ROUND_ONE, '{"round":20791007,"signature":"123"}');
             assertFalse(ok);
@@ -745,7 +749,7 @@ contract DrandVerifierQuicknetV2Test is Test {
             assertEq(norm, bytes32(0));
         }
 
-        // Malformed JSON and non-uint numeric syntax revert inside JSONParserLib as documented.
+        // With ROUND_ONE, truncated JSON and a numeric round of -1 revert with JSONParserLib.ParsingFailed.
         vm.expectRevert(JSONParserLib.ParsingFailed.selector);
         verifier.verifyAPI(ROUND_ONE, '{"round":20791007');
 
@@ -753,7 +757,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         verifier.verifyAPI(ROUND_ONE, string.concat('{"round":-1,"signature":"', SIG_ONE_COMPRESSED_HEX, '"}'));
 
         // Exact 4 KiB adapter boundary: 4096 bytes succeeds, 4097 bytes rejects at the boundary;
-        // 64 KiB within 8,000 gas proves rejection before full calldata-to-memory copy.
+        // a 64 KiB argument with 8,000 gas forwarded rejects before full calldata-to-memory copy.
         {
             string memory padded4096 = _padJsonToLength(validCompressedJson, 4096);
             assertEq(bytes(padded4096).length, 4096);
@@ -813,7 +817,7 @@ contract DrandVerifierQuicknetV2Test is Test {
     }
 
     function testPrecompileFailClosedOnMalformedReturnSizesAndInvalidPairingWord() public {
-        // 1. Pairing returning 2 (non-1 nonzero word) must return false (strict `out[0] == 1`).
+        // 1. If PAIRING returns the word `2`, `verify` returns `false` and `verifyCanonical` returns `(false, 0, empty bytes)` (strict `out[0] == 1`).
         vm.mockCall(address(0x0f), bytes(""), abi.encode(uint256(2)));
         assertFalse(verifier.verify(ROUND_ONE, SIG_ONE_UNCOMPRESSED));
         {
@@ -824,8 +828,8 @@ contract DrandVerifierQuicknetV2Test is Test {
         }
         vm.clearMockedCalls();
 
-        // 2. Pairing returning empty, 31B, 33B encoding `1` + extra byte (isolates exact size check),
-        //    or reverting with 32B encoding `1` (isolates `callOk`) must fail closed to false.
+        // 2. `verify` returns `false` for empty or 31-byte output and for a revert carrying the 32-byte word `1`.
+        //    For the word `1` plus one extra byte, `verifyNormalized` returns `(false, 0, 0)`.
         vm.mockCall(address(0x0f), bytes(""), bytes(""));
         assertFalse(verifier.verify(ROUND_ONE, SIG_ONE_UNCOMPRESSED));
         vm.clearMockedCalls();
@@ -847,7 +851,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         assertFalse(verifier.verify(ROUND_ONE, SIG_ONE_UNCOMPRESSED));
         vm.clearMockedCalls();
 
-        // 3. MODEXP returning empty, short (63B), or oversized (65B) data reverts PrecompileFailed(0x05).
+        // 3. If MODEXP returns empty, 63B, or 65B data, `verify` reverts with PrecompileFailed(0x05).
         vm.mockCall(address(0x05), bytes(""), bytes(""));
         vm.expectRevert(abi.encodeWithSelector(LibBLSV2.PrecompileFailed.selector, uint8(0x05)));
         verifier.verify(ROUND_ONE, SIG_ONE_COMPRESSED);
@@ -899,7 +903,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         verifier.verify(ROUND_ONE, SIG_ONE_UNCOMPRESSED);
         vm.clearMockedCalls();
 
-        // 5. BLS12_G1ADD (0x0b) returning empty, short (127B), or oversized (129B) data reverts PrecompileFailed(0x0b).
+        // 5. If BLS12_G1ADD (0x0b) returns empty, 127B, or 129B data, `verify` reverts with PrecompileFailed(0x0b).
         vm.mockCall(address(0x0b), bytes(""), bytes(""));
         vm.expectRevert(abi.encodeWithSelector(LibBLSV2.PrecompileFailed.selector, uint8(0x0b)));
         verifier.verify(ROUND_ONE, SIG_ONE_UNCOMPRESSED);
@@ -937,7 +941,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         assertFalse(verifier.verify{gas: 400_000}(ROUND_ONE, tampered));
     }
 
-    /// @dev BLS signatures are unique per (pubkey, round), so for fixed ROUND_ONE every other 48B payload is invalid.
+    /// @dev Among 48-byte inputs for `ROUND_ONE`, only `SIG_ONE_COMPRESSED` can verify.
     /// forge-config: default.fuzz.runs = 32
     function testFuzzVerifyReturnsFalseOnRandomCompressedForFixedRound(bytes32 a, bytes32 b) public view {
         bytes memory randomCompressed = abi.encodePacked(a, b);
@@ -948,7 +952,7 @@ contract DrandVerifierQuicknetV2Test is Test {
         assertFalse(verifier.verify{gas: 400_000}(ROUND_ONE, randomCompressed));
     }
 
-    /// @dev BLS signatures are unique per (pubkey, round), so for fixed ROUND_ONE every other 96B payload is invalid.
+    /// @dev Among 96-byte inputs for `ROUND_ONE`, only `SIG_ONE_UNCOMPRESSED` can verify.
     /// forge-config: default.fuzz.runs = 32
     function testFuzzVerifyReturnsFalseOnRandomUncompressedForFixedRound(bytes32 a, bytes32 b, bytes32 c) public view {
         bytes memory randomUncompressed = abi.encodePacked(a, b, c);
@@ -956,9 +960,10 @@ contract DrandVerifierQuicknetV2Test is Test {
         assertFalse(verifier.verify{gas: 400_000}(ROUND_ONE, randomUncompressed));
     }
 
-    /// @dev For any arbitrary (round, 48B payload), verifyCanonical never reverts and returns self-consistent outputs.
+    /// @dev With working precompiles and 400,000 gas, sampled 48-byte inputs must return without reverting;
+    ///      check the hash and canonical length on success, or zero hash and empty bytes on failure.
     /// forge-config: default.fuzz.runs = 32
-    function testFuzzVerifyCanonicalInvariantOnArbitraryRoundAndPayload(uint64 round, bytes32 a, bytes32 b)
+    function testFuzzVerifyCanonicalInvariantOnArbitraryRoundAnd48BytePayload(uint64 round, bytes32 a, bytes32 b)
         public
         view
     {

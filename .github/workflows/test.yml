@@ -9,7 +9,7 @@ on:
 
 jobs:
   check:
-    name: Deterministic build & test (v1 + v2, default + via-ir, solc 0.8.34)
+    name: Non-FFI build & test (v1 + v2 default, v2 via-ir, solc 0.8.34)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -33,10 +33,10 @@ jobs:
       - name: Run Forge build
         run: forge build --sizes
 
-      - name: Run deterministic Forge tests (default compiler pipeline)
+      - name: Run non-FFI Forge tests (v1 + v2, default compiler pipeline)
         run: forge test -vvv
 
-      - name: Run deterministic v2 Forge tests (via-ir pipeline)
+      - name: Run non-FFI v2 Forge tests (via-ir pipeline)
         run: FOUNDRY_VIA_IR=true FOUNDRY_SRC=src/v2 FOUNDRY_TEST=test/v2 forge test --no-match-test "FFI" -vv
 
   v2-compat:
@@ -102,7 +102,7 @@ jobs:
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
 
-      - name: Install pinned Python dependencies for FFI tests
+      - name: Install pinned py-ecc for FFI tests
         run: |
           python3 -m pip install --upgrade pip
           python3 -m pip install py-ecc==8.0.0

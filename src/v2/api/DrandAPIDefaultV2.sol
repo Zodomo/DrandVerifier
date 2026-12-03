@@ -34,8 +34,10 @@ library DrandAPIDefaultV2 {
     /// @notice Decodes a raw drand default-network JSON API response.
     /// @dev Expects a JSON object (<= `MAX_API_RESPONSE_BYTES`) containing `round` (`2..type(uint64).max`),
     ///      `previous_signature` (192 hex chars), and `signature` (192 or 384 hex chars) fields. Parsed `uint256`
-    ///      rounds below `2` or exceeding `type(uint64).max` return `false`; values exceeding `type(uint256).max`,
-    ///      non-uint numeric syntax, or malformed JSON can revert inside `JSONParserLib`.
+    ///      rounds below `2` or exceeding `type(uint64).max`, or wrong length / non-hex bytes in a successfully decoded
+    ///      string, return `false`. Malformed JSON, failed unsigned-integer conversion (non-uint syntax or
+    ///      integers exceeding `type(uint256).max`), or string unescaping errors (for example, `\uD800` at the
+    ///      end of a signature string) can revert inside `JSONParserLib`.
     ///      Follows Solady `JSONParserLib.at` duplicate-key semantics: for identically spelled raw keys,
     ///      the last occurrence wins, and escaped key spellings are distinct lookup keys.
     ///      Callers must still validate the decoded `round` against their expected target round.
@@ -76,12 +78,13 @@ library DrandAPIDefaultV2 {
 
     /// @notice Decodes a raw drand default-network JSON API response bound to `expectedRound`.
     /// @dev Rejects `expectedRound < 2`, payloads exceeding `MAX_API_RESPONSE_BYTES`, parsed `uint256` rounds
-    ///      unequal to `expectedRound` (including `uint64` overflows up to `type(uint256).max`), wrong decoded hex
-    ///      lengths, and non-hex characters without reverting.
+    ///      unequal to `expectedRound` (including `uint64` overflows up to `type(uint256).max`), and wrong length or
+    ///      non-hex bytes in a successfully decoded string without reverting.
     ///      Follows Solady `JSONParserLib.at` duplicate-key semantics: for identically spelled raw keys,
     ///      the last occurrence wins, and escaped key spellings are distinct lookup keys.
-    ///      Malformed JSON, non-uint numeric syntax, or integers exceeding `type(uint256).max` can revert inside
-    ///      `JSONParserLib`.
+    ///      Malformed JSON, failed unsigned-integer conversion (non-uint syntax or integers exceeding
+    ///      `type(uint256).max`), or string unescaping errors (for example, `\uD800` at the end of a signature
+    ///      string) can revert inside `JSONParserLib`.
     function decodeAPIResponseForRound(uint64 expectedRound, string memory response)
         internal
         pure

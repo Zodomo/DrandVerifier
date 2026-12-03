@@ -8,10 +8,10 @@ import {DrandVerifierQuicknetV2} from "./DrandVerifierQuicknetV2.sol";
 /// @notice Ultra-slim zero-dependency linked facade for drand quicknet verification (v2).
 /// @dev Exposes only the 4 external verification/decompression entrypoints matching `IDrandVerifierQuicknetV2`
 ///      to keep deployed library bytecode and ABI minimal. Consumers can link it via `DELEGATECALL` or call a
-///      deployed instance directly via `STATICCALL` through `IDrandVerifierQuicknetV2` (note: under `STATICCALL`,
-///      `verifyNormalized`'s `chainScopedHash` is scoped to the library's address, not the caller).
-///      Constants, schedule helpers, and `scopedHash` stay internal so consumers incur zero external calls and
-///      zero linked bytecode overhead.
+///      deployed instance directly via `STATICCALL` through `IDrandVerifierQuicknetV2` (when `verified` is true
+///      under `STATICCALL`, `verifyNormalized`'s `chainScopedHash` is scoped to the library's address, not the caller).
+///      Constants, schedule helpers, and `scopedHash` stay internal: they add no external ABI entrypoint and
+///      require no library call; used helper logic is compiled into the consumer.
 ///      Failure semantics: a `false` return means this call did not verify the proof — it is NOT proof that the
 ///      beacon is invalid. Do not slash, forfeit, or settle against a party on `false` alone.
 library DrandVerifierQuicknetLibV2 {

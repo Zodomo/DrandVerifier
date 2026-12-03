@@ -5,7 +5,7 @@ pragma solidity ^0.8.27;
 /// @notice Internal library for decoding ASCII hex strings into raw bytes (v2).
 library LibHexV2 {
     /// @notice Decodes an ASCII hex string into raw bytes.
-    /// @dev Returns `(false, "")` when length is odd or any nibble is not `[0-9a-fA-F]`.
+    /// @dev Returns `(false, "")` if the byte length is odd or any input byte is not an ASCII hex digit (`[0-9a-fA-F]`).
     ///      The input is expected without a `0x` prefix.
     function _tryDecodeHex(string memory hexString) internal pure returns (bool, bytes memory) {
         bytes memory chars = bytes(hexString);

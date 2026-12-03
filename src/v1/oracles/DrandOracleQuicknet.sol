@@ -35,11 +35,13 @@ contract DrandOracleQuicknet is IDrandOracleQuicknet {
         return DrandVerifierQuicknet.verify(round, sig);
     }
 
-    /// @notice Non-reverting wrapper around `verify`.
-    /// @dev Infinity, non-canonical coordinates, and off-curve points are rejected cheaply before pairing.
-    ///      On-curve points outside the prime-order G1 subgroup still reach `BLS12_PAIRING_CHECK`, which
-    ///      consumes all forwarded gas on error per EIP-2537; callers that must continue after failure
-    ///      should pass an explicit gas limit (e.g., `oracle.safeVerify{gas: ...}(...)`).
+    /// @notice Wrapper around `verify` that catches inner verification failures and returns `false`.
+    /// @dev Catches failures of the external `this.verify` self-call, but cannot catch out-of-gas exhaustion
+    ///      of this wrapper's own frame (including argument handling). Infinity, non-canonical coordinates, and
+    ///      off-curve uncompressed points are rejected before pairing; on-curve points outside the prime-order
+    ///      G1 subgroup still reach `BLS12_PAIRING_CHECK`, which consumes all forwarded gas on error per EIP-2537.
+    ///      If the caller must continue after failure, reserve gas and handle failure of the outer call with
+    ///      `try/catch` or a checked `staticcall`.
     function safeVerify(uint64 round, bytes memory sig) public view override returns (bool) {
         try this.verify(round, sig) returns (bool verified) {
             return verified;
@@ -49,8 +51,11 @@ contract DrandOracleQuicknet is IDrandOracleQuicknet {
     }
 
     /// @notice Decodes and verifies a raw drand quicknet JSON API payload.
-    /// @dev Authenticates the `round` embedded inside `response`, not a caller-supplied expected round.
-    ///      Malformed JSON can revert inside `JSONParserLib.parse()` before `safeVerify` is reached.
+    /// @dev Verifies the signature against the `round` embedded inside `response` without binding a
+    ///      caller-supplied expected round. Malformed JSON, non-uint syntax (negative, fractional, or
+    ///      scientific notation), an integer greater than `type(uint256).max`, or JSON string decoding
+    ///      errors (such as a trailing unpaired high surrogate like `\uD800`) can revert inside
+    ///      `JSONParserLib` before `safeVerify` is reached.
     function verifyAPI(string calldata response) public view override returns (bool) {
         (bool decoded, uint64 round, bytes memory signature) = DrandVerifierQuicknet.decodeAPIResponse(response);
         if (!decoded) return false;
@@ -58,8 +63,8 @@ contract DrandOracleQuicknet is IDrandOracleQuicknet {
     }
 
     /// @notice Verifies signature and derives encoding-invariant random outputs.
-    /// @dev `chainScopedHash` is scoped to this oracle contract (`address(this)`) and `block.chainid`,
-    ///      not to an external caller or application session/request.
+    /// @dev On success, `chainScopedHash` binds `block.chainid` and `address(this)`: this oracle on a direct call,
+    ///      or the delegating contract on a `DELEGATECALL`. It does not bind a session or request.
     function verifyNormalized(uint64 round, bytes calldata sig) public view override returns (bool, bytes32, bytes32) {
         return DrandVerifierQuicknet.verifyNormalized(round, sig);
     }

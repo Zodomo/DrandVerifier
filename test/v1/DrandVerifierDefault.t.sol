@@ -68,23 +68,23 @@ contract DrandVerifierDefaultTest is Test {
         verifier = new DrandOracleDefault();
     }
 
-    function testVerifyAcceptsKnownDefaultNetworkUncompressedSignatureRoundOne() public view {
+    function testVerifyAcceptsKnownDefaultNetworkUncompressedSignatureRound5997160() public view {
         assertTrue(verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_UNCOMPRESSED));
     }
 
-    function testVerifyAcceptsKnownDefaultNetworkCompressedSignatureRoundOne() public view {
+    function testVerifyAcceptsKnownDefaultNetworkCompressedSignatureRound5997160() public view {
         assertTrue(verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_COMPRESSED));
     }
 
-    function testSafeVerifyAcceptsKnownDefaultNetworkCompressedSignatureRoundOne() public view {
+    function testSafeVerifyAcceptsKnownDefaultNetworkCompressedSignatureRound5997160() public view {
         assertTrue(verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, SIG_ONE_COMPRESSED));
     }
 
-    function testVerifyAcceptsKnownDefaultNetworkUncompressedSignatureRoundTwo() public view {
+    function testVerifyAcceptsKnownDefaultNetworkUncompressedSignatureRound5997161() public view {
         assertTrue(verifier.verify(ROUND_TWO, PREV_SIG_TWO_COMPRESSED, SIG_TWO_UNCOMPRESSED));
     }
 
-    function testVerifyAcceptsKnownDefaultNetworkCompressedSignatureRoundTwo() public view {
+    function testVerifyAcceptsKnownDefaultNetworkCompressedSignatureRound5997161() public view {
         assertTrue(verifier.verify(ROUND_TWO, PREV_SIG_TWO_COMPRESSED, SIG_TWO_COMPRESSED));
     }
 
@@ -270,7 +270,7 @@ contract DrandVerifierDefaultTest is Test {
         assertEq(compressedChainScoped, expectedChainScoped);
     }
 
-    function testLinkedVerificationScopesHashesToEachConsumer() public {
+    function testLinkedVerificationSharesNormalizedHashAndScopesChainHashPerConsumer() public {
         DefaultLinkedConsumer first = new DefaultLinkedConsumer();
         DefaultLinkedConsumer second = new DefaultLinkedConsumer();
         (bool firstVerified, bytes32 firstNormalized, bytes32 firstScoped) =
@@ -369,12 +369,12 @@ contract DrandVerifierDefaultTest is Test {
         assertEq(chainScopedHash, bytes32(0));
     }
 
-    function testDecompressSignatureReturnsExpectedUncompressedBytesRoundOne() public view {
+    function testDecompressSignatureReturnsExpectedUncompressedBytesRound5997160() public view {
         bytes memory decompressed = verifier.decompressSignature(SIG_ONE_COMPRESSED);
         assertEq(decompressed, SIG_ONE_UNCOMPRESSED);
     }
 
-    function testDecompressSignatureReturnsExpectedUncompressedBytesRoundTwo() public view {
+    function testDecompressSignatureReturnsExpectedUncompressedBytesRound5997161() public view {
         bytes memory decompressed = verifier.decompressSignature(SIG_TWO_COMPRESSED);
         assertEq(decompressed, SIG_TWO_UNCOMPRESSED);
     }
@@ -438,7 +438,7 @@ contract DrandVerifierDefaultTest is Test {
         uint256 gasBefore = gasleft();
         assertFalse(verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed));
         uint256 gasUsed = gasBefore - gasleft();
-        assertLt(gasUsed, 50_000, "off-curve uncompressed point should reject cheaply before pairing");
+        assertLt(gasUsed, 50_000, "off-curve uncompressed point should reject using less than 50,000 gas");
 
         assertFalse(verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, malformed));
     }
@@ -490,14 +490,14 @@ contract DrandVerifierDefaultTest is Test {
         uint256 gasBefore = gasleft();
         assertFalse(verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, tampered));
         uint256 gasUsed = gasBefore - gasleft();
-        assertLt(gasUsed, 50_000, "bit-flipped uncompressed point should reject cheaply before pairing");
+        assertLt(gasUsed, 50_000, "bit-flipped uncompressed point should reject using less than 50,000 gas");
     }
 
     function testVerifyRejectsUncompressedSignatureWithNonCanonicalFieldElement() public view {
         uint256 gasBefore = gasleft();
         assertFalse(verifier.verify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, _uncompressedSignatureWithX1EqualFieldPrime()));
         uint256 gasUsed = gasBefore - gasleft();
-        assertLt(gasUsed, 50_000, "non-canonical uncompressed point should reject cheaply before pairing");
+        assertLt(gasUsed, 50_000, "non-canonical uncompressed point should reject using less than 50,000 gas");
 
         assertFalse(
             verifier.safeVerify(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, _uncompressedSignatureWithX1EqualFieldPrime())
@@ -538,8 +538,7 @@ contract DrandVerifierDefaultTest is Test {
     }
 
     /// forge-config: default.fuzz.runs = 32
-    function testFuzzVerifyRejectsRandomUncompressedPayload(
-        uint64 round,
+    function testFuzzVerifyDoesNotAcceptOtherUncompressedPayloadForFixedRoundAndPredecessor(
         bytes32 a,
         bytes32 b,
         bytes32 c,
@@ -548,12 +547,9 @@ contract DrandVerifierDefaultTest is Test {
         bytes32 f
     ) public view {
         bytes memory randomSignature = abi.encodePacked(a, b, c, d, e, f);
-        bytes32 sigHash = keccak256(randomSignature);
+        vm.assume(keccak256(randomSignature) != keccak256(SIG_ONE_UNCOMPRESSED));
 
-        vm.assume(!(round == ROUND_ONE && sigHash == keccak256(SIG_ONE_UNCOMPRESSED)));
-        vm.assume(!(round == ROUND_TWO && sigHash == keccak256(SIG_TWO_UNCOMPRESSED)));
-
-        _assertNotVerifiedOrReverted(round, PREV_SIG_ONE_COMPRESSED, randomSignature);
+        _assertNotVerifiedOrReverted(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, randomSignature);
     }
 
     /// forge-config: default.fuzz.runs = 32
@@ -570,13 +566,15 @@ contract DrandVerifierDefaultTest is Test {
     }
 
     /// forge-config: default.fuzz.runs = 32
-    function testFuzzVerifyRejectsRandomCompressedPayload(uint64 round, bytes32 a, bytes32 b, bytes32 c) public view {
+    function testFuzzVerifyDoesNotAcceptOtherCompressedPayloadForFixedRoundAndPredecessor(
+        bytes32 a,
+        bytes32 b,
+        bytes32 c
+    ) public view {
         bytes memory randomCompressed = abi.encodePacked(a, b, c);
+        vm.assume(keccak256(randomCompressed) != keccak256(SIG_ONE_COMPRESSED));
 
-        vm.assume(!(round == ROUND_ONE && keccak256(randomCompressed) == keccak256(SIG_ONE_COMPRESSED)));
-        vm.assume(!(round == ROUND_TWO && keccak256(randomCompressed) == keccak256(SIG_TWO_COMPRESSED)));
-
-        _assertNotVerifiedOrReverted(round, PREV_SIG_ONE_COMPRESSED, randomCompressed);
+        _assertNotVerifiedOrReverted(ROUND_ONE, PREV_SIG_ONE_COMPRESSED, randomCompressed);
     }
 
     function testDecompressSignatureMatchesFFIForKnownVector() public {
@@ -607,6 +605,7 @@ contract DrandVerifierDefaultTest is Test {
     function testVerifyRejectsTamperedLatestLiveDefaultRoundUncompressedViaFFI() public {
         (uint64 round, bytes memory previousSignature,, bytes memory signatureUncompressed) =
             _fetchLatestDefaultRoundFromApi();
+        assertTrue(verifier.verify(round, previousSignature, signatureUncompressed));
         signatureUncompressed[0] = bytes1(uint8(signatureUncompressed[0]) ^ 0x01);
 
         _assertNotVerifiedOrReverted(round, previousSignature, signatureUncompressed);
@@ -617,6 +616,7 @@ contract DrandVerifierDefaultTest is Test {
     function testVerifyRejectsTamperedLatestLiveDefaultRoundCompressedViaFFI() public {
         (uint64 round, bytes memory previousSignature, bytes memory signatureCompressed,) =
             _fetchLatestDefaultRoundFromApi();
+        assertTrue(verifier.verify(round, previousSignature, signatureCompressed));
         signatureCompressed[0] = bytes1(uint8(signatureCompressed[0]) ^ 0x01);
 
         _assertNotVerifiedOrReverted(round, previousSignature, signatureCompressed);

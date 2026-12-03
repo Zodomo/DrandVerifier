@@ -31,10 +31,11 @@ pragma solidity ^0.8.27;
 
 /// @title LibBLSV2
 /// @notice Zero-dependency internal BLS12-381 library for drand Quicknet and Default network verification (v2).
-/// @dev Owns G1/G2 point types, uncompressed/compressed codecs, canonical/on-curve checks, Fp/Fp2 arithmetic,
-///      RFC 9380 hash-to-curve mapping for G1 and G2, and EIP-2537 pairing-precompile wiring.
-///      Verification paths use non-reverting compressed decoding so invalid signature encodings return `false`
-///      uniformly across compressed and uncompressed formats; `decompress*` helpers remain strict and revert.
+/// @dev Owns G1/G2 point types, uncompressed marshal/unmarshal and compressed decoding, canonical/on-curve checks,
+///      Fp/Fp2 arithmetic, RFC 9380 hash-to-curve mapping for G1 and G2, and EIP-2537 pairing-precompile wiring.
+///      Verification paths reject malformed signature encodings with `false` when required precompiles operate
+///      normally (operational MODEXP/map/add failures revert with `PrecompileFailed`; pairing failure maps to `false`).
+///      `decompress*` helpers remain strict on finite point encodings and revert on invalid inputs.
 ///      Failure semantics: a `false` verification result means this call did not verify the proof (including
 ///      pairing precompile out-of-gas); it is never proof that a beacon is invalid.
 library LibBLSV2 {
@@ -120,6 +121,7 @@ library LibBLSV2 {
     }
 
     /// @notice Unmarshals an uncompressed 96-byte G1 point into split-limb coordinates.
+    /// @dev Checks length only (reverts with `InvalidUncompressedG1Length` otherwise); does not validate coordinates.
     function g1Unmarshal(bytes memory m) internal pure returns (PointG1 memory) {
         if (m.length != UNCOMPRESSED_G1_SIG_LENGTH) revert InvalidUncompressedG1Length();
         return _g1UnmarshalUnchecked(m);
@@ -160,6 +162,7 @@ library LibBLSV2 {
     }
 
     /// @notice Unmarshals an uncompressed 192-byte G2 point into split-limb coordinates (x1, x0, y1, y0).
+    /// @dev Checks length only (reverts with `InvalidUncompressedG2Length` otherwise); does not validate coordinates.
     function g2Unmarshal(bytes memory m) internal pure returns (PointG2 memory) {
         if (m.length != UNCOMPRESSED_G2_SIG_LENGTH) revert InvalidUncompressedG2Length();
         return _g2UnmarshalUnchecked(m);
@@ -215,25 +218,31 @@ library LibBLSV2 {
         return m;
     }
 
-    /// @notice Decompresses a compressed BLS12-381 G1 signature into uncompressed 96-byte form.
-    /// @dev Enforces length, compression flags, non-infinity, canonical x < p, and y^2 == x^3 + 4 (mod p).
-    ///      Reverts with `InvalidCompressedG1Signature` on invalid encodings.
+    /// @notice Decompresses a 48-byte compressed BLS12-381 G1 point into uncompressed 96-byte form.
+    /// @dev Decodes a finite drand G1 point: enforces length, compression flags, non-infinity, canonical x < p,
+    ///      and curve equation y^2 == x^3 + 4 (mod p). If MODEXP operates normally, invalid encodings revert with
+    ///      `InvalidCompressedG1Signature`. A MODEXP failure instead reverts with `PrecompileFailed(0x05)`.
+    ///      Does NOT check prime-order subgroup membership or signature validity (checked during pairing).
     function decompressG1Signature(bytes memory compressedSig) internal view returns (bytes memory) {
         return g1Marshal(_g1UnmarshalCompressed(compressedSig));
     }
 
-    /// @notice Decompresses a compressed BLS12-381 G2 signature into uncompressed 192-byte form.
-    /// @dev Enforces length, compression flags, non-infinity, canonical x1/x0 < p, and curve membership.
-    ///      Reverts with `InvalidCompressedG2Signature` on invalid encodings.
+    /// @notice Decompresses a 96-byte compressed BLS12-381 G2 point into uncompressed 192-byte form.
+    /// @dev Decodes a finite drand G2 point in Zcash/IETF `(x1, x0)` order: enforces length, compression flags,
+    ///      non-infinity, canonical x1/x0 < p, and curve equation y^2 == x^3 + 4(1+i). If MODEXP operates normally,
+    ///      invalid encodings revert with `InvalidCompressedG2Signature`. A MODEXP failure instead reverts with
+    ///      `PrecompileFailed(0x05)`. Does NOT check prime-order subgroup membership or signature validity
+    ///      (checked during pairing, after conversion to EIP-2537 `(x0, x1, y0, y1)` order).
     function decompressG2Signature(bytes memory compressedSig) internal view returns (bytes memory) {
         return g2Marshal(_g2UnmarshalCompressed(compressedSig));
     }
 
     /// @notice Decodes and verifies a drand quicknet G1 signature against a digest and G2 public key.
     /// @dev Accepts compressed (48-byte) or uncompressed (96-byte) G1 encodings.
-    ///      Invalid lengths, flags, infinity, non-canonical coordinates, and off-curve points return
-    ///      `(false, zeroPoint)` without reverting for both compressed and uncompressed encodings.
-    ///      Precompile failures in MODEXP/hash-to-curve revert; pairing call failures map to `false`.
+    ///      When required precompiles operate normally, invalid lengths, flags, infinity, non-canonical coordinates,
+    ///      and off-curve points return `(false, zeroPoint)` without reverting across both formats.
+    ///      Operational MODEXP/map/add precompile failures revert with `PrecompileFailed`; pairing failure maps to `false`.
+    ///      If hashing is reached, an empty DST reverts with `"dst empty"`; a DST longer than 255 bytes reverts with `"dst too long"`.
     function decodeAndVerifyQuicknetSignature(
         bytes memory signature,
         PointG2 memory pubkey,
@@ -259,6 +268,7 @@ library LibBLSV2 {
     }
 
     /// @notice Verifies a drand quicknet signature against a digest and G2 public key.
+    /// @dev If hashing is reached, an empty DST reverts with `"dst empty"`; a DST longer than 255 bytes reverts with `"dst too long"`.
     function verifyQuicknetSignature(bytes memory signature, PointG2 memory pubkey, bytes memory dst, bytes32 digest)
         internal
         view
@@ -270,9 +280,11 @@ library LibBLSV2 {
 
     /// @notice Decodes and verifies a drand default network G2 signature against a digest and G1 public key.
     /// @dev Accepts compressed (96-byte) or uncompressed (192-byte) G2 encodings.
-    ///      Invalid lengths, flags, infinity, non-canonical coordinates, and off-curve points return
-    ///      `(false, zeroPoint)` without reverting for both compressed and uncompressed encodings.
+    ///      When required precompiles operate normally, invalid lengths, flags, infinity, non-canonical coordinates,
+    ///      and off-curve points return `(false, zeroPoint)` without reverting across both formats.
+    ///      Operational MODEXP/map/add precompile failures revert with `PrecompileFailed`; pairing failure maps to `false`.
     ///      G2 prime-order subgroup membership is enforced by EIP-2537 BLS12_PAIRING_CHECK.
+    ///      If hashing is reached, an empty DST reverts with `"dst empty"`; a DST longer than 255 bytes reverts with `"dst too long"`.
     function decodeAndVerifyDefaultSignature(
         bytes memory signature,
         PointG1 memory pubkey,
@@ -300,6 +312,7 @@ library LibBLSV2 {
     }
 
     /// @notice Verifies a drand default network signature against a digest and G1 public key.
+    /// @dev If hashing is reached, an empty DST reverts with `"dst empty"`; a DST longer than 255 bytes reverts with `"dst too long"`.
     function verifyDefaultSignature(bytes memory signature, PointG1 memory pubkey, bytes memory dst, bytes32 digest)
         internal
         view
@@ -309,9 +322,10 @@ library LibBLSV2 {
         return verified;
     }
 
-    /// @notice Non-reverting compressed G1 unmarshaling per Zcash/IETF BLS12-381 rules.
-    /// @dev Returns `(false, zeroPoint)` for wrong length, missing compression flag, infinity flag,
-    ///      non-canonical x >= p, or off-curve x (no square root). MODEXP precompile failure still reverts.
+    /// @notice Compressed G1 decoding per Zcash/IETF BLS12-381 finite-point rules.
+    /// @dev When MODEXP operates normally, returns `(false, zeroPoint)` for wrong length, missing compression flag,
+    ///      infinity flag, non-canonical x >= p, or off-curve x (no square root); operational MODEXP failure reverts
+    ///      with `PrecompileFailed`. Checks curve membership only, not prime-order subgroup membership.
     function _tryG1UnmarshalCompressed(bytes memory m) internal view returns (bool ok, PointG1 memory point) {
         if (m.length != COMPRESSED_G1_SIG_LENGTH) return (false, point);
 
@@ -347,16 +361,19 @@ library LibBLSV2 {
         return (true, PointG1(x_hi, x_lo, yHi, yLo));
     }
 
-    /// @notice Strict compressed G1 unmarshaling that reverts on invalid encodings.
+    /// @notice Strict compressed G1 decoding that reverts on invalid finite-point encodings.
+    /// @dev Checks encoding and curve membership, not prime-order subgroup membership.
     function _g1UnmarshalCompressed(bytes memory m) internal view returns (PointG1 memory point) {
         bool ok;
         (ok, point) = _tryG1UnmarshalCompressed(m);
         if (!ok) revert InvalidCompressedG1Signature();
     }
 
-    /// @notice Non-reverting compressed G2 unmarshaling per drand/EIP-2537-compatible rules.
-    /// @dev Returns `(false, zeroPoint)` for wrong length, missing compression flag, infinity flag,
-    ///      non-canonical x1/x0 >= p, or off-curve x (no Fp2 square root). MODEXP failure still reverts.
+    /// @notice Compressed G2 decoding per Zcash/IETF/drand `(x1, x0)` finite-point rules.
+    /// @dev When MODEXP operates normally, returns `(false, zeroPoint)` for wrong length, missing compression flag,
+    ///      infinity flag, non-canonical x1/x0 >= p, or off-curve x (no Fp2 square root); operational MODEXP failure
+    ///      reverts with `PrecompileFailed`. Checks curve membership only, not prime-order subgroup membership;
+    ///      conversion to EIP-2537's 256-byte G2 operand `(x0, x1, y0, y1)` within the pairing input occurs separately in `_pointG2ToPairingWords`.
     function _tryG2UnmarshalCompressed(bytes memory m) internal view returns (bool ok, PointG2 memory point) {
         if (m.length != COMPRESSED_G2_SIG_LENGTH) return (false, point);
 
@@ -398,7 +415,8 @@ library LibBLSV2 {
         return (true, PointG2(x1_hi, x1_lo, x0_hi, x0_lo, y.c1_hi, y.c1_lo, y.c0_hi, y.c0_lo));
     }
 
-    /// @notice Strict compressed G2 unmarshaling that reverts on invalid encodings.
+    /// @notice Strict compressed G2 decoding that reverts on invalid finite-point encodings.
+    /// @dev Checks encoding and curve membership, not prime-order subgroup membership.
     function _g2UnmarshalCompressed(bytes memory m) internal view returns (PointG2 memory point) {
         bool ok;
         (ok, point) = _tryG2UnmarshalCompressed(m);
@@ -436,6 +454,7 @@ library LibBLSV2 {
     }
 
     /// @notice Computes a square root in Fp2.
+    /// @dev Use the returned coordinates only when `ok` is true.
     function _fp2Sqrt(Fp2 memory z) internal view returns (Fp2 memory y, bool ok) {
         if (_fpIsZero(z.c1_hi, z.c1_lo)) {
             (uint128 y0Hi, uint256 y0Lo, bool hasRoot) = _fpSqrt(z.c0_hi, z.c0_lo);
@@ -455,6 +474,7 @@ library LibBLSV2 {
     }
 
     /// @notice Computes sqrt(a + i*b) in Fp2 for the branch where b != 0.
+    /// @dev Use the returned coordinates only when `ok` is true.
     function _fp2SqrtImaginaryNonZero(uint128 bHi, uint256 bLo, uint128 aHi, uint256 aLo)
         internal
         view
@@ -486,6 +506,7 @@ library LibBLSV2 {
     }
 
     /// @notice Computes sqrt(a^2 + b^2) in Fp, used as intermediate norm term for Fp2 sqrt.
+    /// @dev Use the returned root candidate only when `ok` is true.
     function _fp2NormSqrt(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo)
         internal
         view
@@ -497,7 +518,8 @@ library LibBLSV2 {
         return _fpSqrt(sumHi, sumLo);
     }
 
-    /// @notice Recovers imaginary component y1 from b and y0 using y1 = b / (2*y0).
+    /// @notice Recovers imaginary component y1 from b and nonzero y0 using y1 = b / (2*y0).
+    /// @dev Requires `y0 != 0`; otherwise `_fpInv` reverts with `"inverse of zero"`.
     function _fp2RecoverImaginaryPart(uint128 bHi, uint256 bLo, uint128 y0Hi, uint256 y0Lo)
         internal
         view
@@ -509,6 +531,7 @@ library LibBLSV2 {
     }
 
     /// @notice Finds y0 satisfying y0^2 = (a ± t)/2 for Fp2 sqrt reconstruction.
+    /// @dev Use the returned root candidate only when `hasY0` is true.
     function _fp2SqrtRealComponent(uint128 aHi, uint256 aLo, uint128 tHi, uint256 tLo)
         internal
         view
@@ -527,7 +550,8 @@ library LibBLSV2 {
         return _fpSqrt(candHi, candLo);
     }
 
-    /// @notice Checks if an Fp2 element is lexicographically larger than (p-1)/2 under drand sign convention.
+    /// @notice Returns whether an Fp2 element `y` is lexicographically greater than `-y`, comparing imaginary `c1` first.
+    /// @dev Tests `c1 > (p - 1) / 2` when `c1 != 0`, otherwise `c0 > (p - 1) / 2`.
     function _isLexicographicallyLargest(uint128 c1Hi, uint256 c1Lo, uint128 c0Hi, uint256 c0Lo)
         internal
         pure
@@ -540,8 +564,10 @@ library LibBLSV2 {
     }
 
     /// @notice Computes a candidate square root in Fp (`a^((p+1)/4) mod p`) for p % 4 == 3.
-    /// @dev Returns `(0, 0, true)` for zero. For nonzero quadratic residues, returns one reduced (mod `p`)
-    ///      square-root candidate without sign normalization; callers must select the required sign (`y` vs `p - y`).
+    /// @dev Returns `(0, 0, true)` for zero. Use the returned root candidate only when `hasRoot` is true:
+    ///      for nonzero quadratic residues, returns one reduced (mod `p`) square-root candidate without sign
+    ///      normalization (callers that require a particular sign must select between `y` and `p - y`); for
+    ///      nonsquares, `hasRoot` is false and the exponentiation candidate is not cleared.
     function _fpSqrt(uint128 aHi, uint256 aLo) internal view returns (uint128 rootHi, uint256 rootLo, bool hasRoot) {
         if (_fpIsZero(aHi, aLo)) {
             return (0, 0, true);
@@ -553,6 +579,7 @@ library LibBLSV2 {
     }
 
     /// @notice Computes multiplicative inverse in Fp via exponentiation to p-2.
+    /// @dev Reverts with `"inverse of zero"` when the input is `0`.
     function _fpInv(uint128 aHi, uint256 aLo) internal view returns (uint128 outHi, uint256 outLo) {
         require(!_fpIsZero(aHi, aLo), "inverse of zero");
         return _fpModExp(aHi, aLo, P_MINUS_2_HI, P_MINUS_2_LO);
@@ -716,7 +743,7 @@ library LibBLSV2 {
         return _fpSubRaw(P_HI, P_LO, aHi, aLo);
     }
 
-    /// @notice Adds two split-limb integers without modular reduction.
+    /// @notice Adds two split-limb integers modulo 2^384 without reduction modulo p.
     function _fpAddRaw(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo)
         internal
         pure
@@ -729,7 +756,7 @@ library LibBLSV2 {
         }
     }
 
-    /// @notice Subtracts two split-limb integers without modular reduction.
+    /// @notice Subtracts two split-limb integers modulo 2^384 without reduction modulo p.
     function _fpSubRaw(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo)
         internal
         pure
@@ -913,6 +940,7 @@ library LibBLSV2 {
     }
 
     /// @notice Hashes a message to a G1 point following RFC 9380 and EIP-2537.
+    /// @dev An empty DST reverts with `"dst empty"`; a DST longer than 255 bytes reverts with `"dst too long"`.
     function _hashToPointG1(bytes memory dst, bytes memory message) internal view returns (PointG1 memory out) {
         bytes memory uniformBytes = _expandMsg(dst, message, 128);
         _modPInPlace(uniformBytes, 0);
@@ -942,6 +970,7 @@ library LibBLSV2 {
     }
 
     /// @notice Hashes a message to a G2 point following RFC 9380 and EIP-2537.
+    /// @dev An empty DST reverts with `"dst empty"`; a DST longer than 255 bytes reverts with `"dst too long"`.
     function _hashToPointG2(bytes memory dst, bytes memory message) internal view returns (uint256[8] memory out) {
         bytes memory uniformBytes = _expandMsg(dst, message, 256);
 
@@ -996,6 +1025,8 @@ library LibBLSV2 {
     }
 
     /// @notice Reduces a 64-byte limb chunk inside a byte buffer modulo p in-place.
+    /// @dev Requires at least 64 bytes starting at `offset` (reverts with `"modp out of bounds"` otherwise).
+    ///      Reverts with `PrecompileFailed(0x05)` on MODEXP precompile failure.
     function _modPInPlace(bytes memory input, uint256 offset) internal view {
         require(offset <= input.length && input.length - offset >= 64, "modp out of bounds");
 
@@ -1028,7 +1059,9 @@ library LibBLSV2 {
         if (!ok) revert PrecompileFailed(uint8(MODEXP_ADDRESS));
     }
 
-    /// @notice Expands a message into pseudo-random bytes using SHA-256 XMD-style chaining (RFC 9380 Section 5.3.1).
+    /// @notice Expands a message into pseudo-random bytes using SHA-256 XMD (RFC 9380 Section 5.3.1).
+    /// @dev Accepts DST lengths in `1..255` (reverts with `"dst empty"` or `"dst too long"`; does not perform
+    ///      RFC 9380 Section 5.3.3 hashing for oversized DSTs) and `nBytes` in `1..8160` (`"invalid expand length"`).
     function _expandMsg(bytes memory dst, bytes memory message, uint16 nBytes) internal pure returns (bytes memory) {
         uint256 domainLen = dst.length;
         require(domainLen > 0, "dst empty");

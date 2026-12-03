@@ -226,7 +226,7 @@ contract DrandVerifierQuicknetTest is Test {
         assertEq(compressedChainScoped, expectedChainScoped);
     }
 
-    function testLinkedVerificationScopesHashesToEachConsumer() public {
+    function testLinkedVerificationSharesNormalizedHashAndScopesChainHashPerConsumer() public {
         QuicknetLinkedConsumer first = new QuicknetLinkedConsumer();
         QuicknetLinkedConsumer second = new QuicknetLinkedConsumer();
         (bool firstVerified, bytes32 firstNormalized, bytes32 firstScoped) =
@@ -328,28 +328,12 @@ contract DrandVerifierQuicknetTest is Test {
         verifier.decompressSignature(_compressedSignatureWithXEqualFieldPrime());
     }
 
-    function testDecompressSignatureRevertsOnOffCurveCompressedPoint() public view {
-        bytes4 errorSelector = bytes4(keccak256("Error(string)"));
-        bytes memory expected = abi.encodeWithSelector(errorSelector, "Invalid G1 point: no square root");
-
-        bool found;
-        for (uint256 x = 0; x < 256 && !found; x++) {
-            bytes memory candidate = new bytes(48);
-            uint128 xHiWithCompressedFlag = 0x80000000000000000000000000000000;
-            assembly {
-                mstore(add(candidate, 0x20), shl(128, xHiWithCompressedFlag))
-                mstore(add(candidate, 0x30), x)
-            }
-
-            (bool success, bytes memory returnData) =
-                address(verifier).staticcall(abi.encodeCall(DrandOracleQuicknet.decompressSignature, (candidate)));
-
-            if (!success && keccak256(returnData) == keccak256(expected)) {
-                found = true;
-            }
-        }
-
-        assertTrue(found, "expected at least one off-curve x to revert");
+    function testDecompressSignatureRevertsForCompressedXWithNoY() public {
+        // x = 1 -> x^3 + 4 = 5, Legendre(5 / p) = -1 (no square root in Fp).
+        bytes memory noSqrtG1 =
+            hex"800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001";
+        vm.expectRevert(bytes("Invalid G1 point: no square root"));
+        verifier.decompressSignature(noSqrtG1);
     }
 
     function testUnmarshalAndUnmarshalCompressedProduceSameSignaturePoint() public view {
@@ -406,7 +390,7 @@ contract DrandVerifierQuicknetTest is Test {
         uint256 gasBefore = gasleft();
         assertFalse(verifier.verify(ROUND_ONE, malformed));
         uint256 gasUsed = gasBefore - gasleft();
-        assertLt(gasUsed, 50_000, "off-curve uncompressed point should reject cheaply before pairing");
+        assertLt(gasUsed, 50_000, "off-curve uncompressed point should reject using less than 50,000 gas");
 
         assertFalse(verifier.safeVerify(ROUND_ONE, malformed));
     }
@@ -499,26 +483,26 @@ contract DrandVerifierQuicknetTest is Test {
     }
 
     /// forge-config: default.fuzz.runs = 32
-    function testFuzzVerifyRejectsRandomUncompressedPayload(uint64 round, bytes32 a, bytes32 b, bytes32 c) public view {
+    function testFuzzVerifyDoesNotAcceptOtherUncompressedPayloadForFixedRound(bytes32 a, bytes32 b, bytes32 c)
+        public
+        view
+    {
         bytes memory randomUncompressed = abi.encodePacked(a, b, c);
+        vm.assume(keccak256(randomUncompressed) != keccak256(SIG_ONE_UNCOMPRESSED));
 
-        bytes32 signatureHash = keccak256(randomUncompressed);
-        vm.assume(!(round == ROUND_ONE && signatureHash == keccak256(SIG_ONE_UNCOMPRESSED)));
-        vm.assume(!(round == ROUND_TWO && signatureHash == keccak256(SIG_TWO_UNCOMPRESSED)));
-
-        _assertNotVerifiedOrReverted(round, randomUncompressed);
+        _assertNotVerifiedOrReverted(ROUND_ONE, randomUncompressed);
     }
 
     /// forge-config: default.fuzz.runs = 32
-    function testFuzzVerifyRejectsRandomCompressedPayload(uint64 round, bytes32 a, bytes32 b) public view {
+    function testFuzzVerifyDoesNotAcceptOtherCompressedPayloadForFixedRound(bytes32 a, bytes32 b) public view {
         bytes memory randomCompressed = abi.encodePacked(a, b);
         assembly {
             mstore(randomCompressed, 48)
         }
 
-        vm.assume(!(round == ROUND_ONE && keccak256(randomCompressed) == keccak256(SIG_ONE_COMPRESSED)));
+        vm.assume(keccak256(randomCompressed) != keccak256(SIG_ONE_COMPRESSED));
 
-        _assertNotVerifiedOrReverted(round, randomCompressed);
+        _assertNotVerifiedOrReverted(ROUND_ONE, randomCompressed);
     }
 
     /// @notice Fetches latest drand quicknet round over FFI, parses JSON with Solady, and verifies the live signature.
@@ -536,6 +520,7 @@ contract DrandVerifierQuicknetTest is Test {
     /// @notice Confirms tampering a live drand signature causes verification failure.
     function testVerifyRejectsTamperedLatestLiveDrandRoundViaFFI() public {
         (uint64 round, bytes memory signature) = _fetchLatestDrandRoundFromApi();
+        assertTrue(verifier.verify(round, signature));
         signature[0] = bytes1(uint8(signature[0]) ^ 0x01);
         _assertNotVerifiedOrReverted(round, signature);
         assertFalse(verifier.safeVerify(round, signature));

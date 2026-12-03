@@ -17,4 +17,4 @@ no_match_test = "^$"
 ffi = true
 no_match_test = "^$"
 
-# See more config options https://github.com/foundry-rs/foundry/blob/master/crates/config/README.md#all-options
+# See more config options https://getfoundry.sh/config/reference/overview

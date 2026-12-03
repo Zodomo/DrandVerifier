@@ -7,8 +7,10 @@ pragma solidity ^0.8.27;
 ///      - Network: drand quicknet (`bls-unchained-g1-rfc9380`)
 ///      - Chain hash: `52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971`
 ///      - Source: `https://api.drand.sh/v2/chains/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/rounds/{20791007..20791011}`
-///      - Uncompressed G1 bytes independently derived via `py_ecc.bls.point_compression.decompress_G1`
-///        and verified against onchain BLS12-381 pairing in `DrandVerifierQuicknetV2Test`.
+///      - To reproduce the uncompressed bytes, apply `py_ecc.bls.point_compression.decompress_G1`
+///        to the compressed integer and serialize `x` then `y`, 48 bytes each, big-endian.
+///      - Checked against the EIP-2537 pairing precompile in
+///        `DrandVerifierQuicknetV2Test.testConsecutiveQuicknetVectorsVerifyAcrossCompressedAndUncompressed`.
 ///      - Zero external dependencies (no `forge-std` import).
 library DrandQuicknetVectors {
     struct Vector {
@@ -65,6 +67,7 @@ library DrandQuicknetVectors {
     bytes32 internal constant NORMALIZED_HASH_4 = 0x143036b27b78db90575646c37fffdc814052d3c7f591a8885cdb63f9c8c4ca1a;
 
     /// @notice Returns the vector at index `0..COUNT - 1`.
+    /// @dev Reverts with `"vector out of bounds"` when `index >= COUNT`.
     function get(uint256 index) internal pure returns (Vector memory) {
         if (index == 0) return Vector(ROUND_0, TIMESTAMP_0, COMPRESSED_0, UNCOMPRESSED_0, NORMALIZED_HASH_0);
         if (index == 1) return Vector(ROUND_1, TIMESTAMP_1, COMPRESSED_1, UNCOMPRESSED_1, NORMALIZED_HASH_1);
@@ -75,6 +78,7 @@ library DrandQuicknetVectors {
     }
 
     /// @notice Looks up a vector by Quicknet round number (`FIRST_ROUND..LAST_ROUND`).
+    /// @dev Reverts with `"vector round out of range"` outside the inclusive range.
     function byRound(uint64 round) internal pure returns (Vector memory) {
         require(round >= FIRST_ROUND && round <= LAST_ROUND, "vector round out of range");
         return get(uint256(round - FIRST_ROUND));
