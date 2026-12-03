@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.34;
 
-import {BLS2} from "../../lib/bls-solidity/src/libraries/BLS2.sol";
+import {BLS2} from "../../../lib/bls-solidity/src/libraries/BLS2.sol";
 import {IDrandOracleDefault} from "../interfaces/IDrandOracleDefault.sol";
 import {DrandVerifierDefault} from "../verifiers/DrandVerifierDefault.sol";
 
@@ -58,6 +58,9 @@ contract DrandOracleDefault is IDrandOracleDefault {
         }
     }
 
+    /// @notice Decodes and verifies a raw drand default network JSON API payload.
+    /// @dev Authenticates the `round` embedded inside `response`, not a caller-supplied expected round.
+    ///      Malformed JSON can revert inside `JSONParserLib.parse()` before `safeVerify` is reached.
     function verifyAPI(string calldata response) public view override returns (bool) {
         (bool decoded, uint64 round, bytes memory previousSignature, bytes memory signature) =
             DrandVerifierDefault.decodeAPIResponse(response);
@@ -65,6 +68,9 @@ contract DrandOracleDefault is IDrandOracleDefault {
         return safeVerify(round, previousSignature, signature);
     }
 
+    /// @notice Verifies signature and derives encoding-invariant random outputs.
+    /// @dev `chainScopedHash` is scoped to this oracle contract (`address(this)`) and `block.chainid`,
+    ///      not to an external caller or application session/request.
     function verifyNormalized(uint64 round, bytes calldata previousSignature, bytes calldata signature)
         public
         view

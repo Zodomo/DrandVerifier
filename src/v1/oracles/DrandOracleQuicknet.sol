@@ -1,7 +1,7 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.34;
 
-import {BLS2} from "../../lib/bls-solidity/src/libraries/BLS2.sol";
+import {BLS2} from "../../../lib/bls-solidity/src/libraries/BLS2.sol";
 import {IDrandOracleQuicknet} from "../interfaces/IDrandOracleQuicknet.sol";
 import {DrandVerifierQuicknet} from "../verifiers/DrandVerifierQuicknet.sol";
 
@@ -48,12 +48,18 @@ contract DrandOracleQuicknet is IDrandOracleQuicknet {
         }
     }
 
+    /// @notice Decodes and verifies a raw drand quicknet JSON API payload.
+    /// @dev Authenticates the `round` embedded inside `response`, not a caller-supplied expected round.
+    ///      Malformed JSON can revert inside `JSONParserLib.parse()` before `safeVerify` is reached.
     function verifyAPI(string calldata response) public view override returns (bool) {
         (bool decoded, uint64 round, bytes memory signature) = DrandVerifierQuicknet.decodeAPIResponse(response);
         if (!decoded) return false;
         return safeVerify(round, signature);
     }
 
+    /// @notice Verifies signature and derives encoding-invariant random outputs.
+    /// @dev `chainScopedHash` is scoped to this oracle contract (`address(this)`) and `block.chainid`,
+    ///      not to an external caller or application session/request.
     function verifyNormalized(uint64 round, bytes calldata sig) public view override returns (bool, bytes32, bytes32) {
         return DrandVerifierQuicknet.verifyNormalized(round, sig);
     }

@@ -1,13 +1,67 @@
-// SPDX-License-Identifier: VPL
-pragma solidity ^0.8.34;
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.27;
 
-import {BLS2} from "../../lib/bls-solidity/src/libraries/BLS2.sol";
+/*
+ * PointG1, PointG2, g1Marshal, g1Unmarshal, g2Marshal, g2Unmarshal, as well as
+ * the G1 hash-to-curve/reduction, RFC 9380 XMD expansion, and G1 pairing-packet
+ * lineage are adapted from randa-mu/bls-solidity (BLS2.sol) under the MIT License:
+ *
+ * MIT License
+ *
+ * Copyright (c) 2025 Randamu
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ */
 
-/// @title LibBLS
-/// @notice Internal BLS12-381 utilities for drand Quicknet and Default network verification.
-/// @dev Provides validated compressed G1/G2 decoding, canonical/on-curve checks, Fp/Fp2 arithmetic helpers,
+/// @title LibBLSV2
+/// @notice Zero-dependency internal BLS12-381 library for drand Quicknet and Default network verification (v2).
+/// @dev Owns G1/G2 point types, uncompressed/compressed codecs, canonical/on-curve checks, Fp/Fp2 arithmetic,
 ///      RFC 9380 hash-to-curve mapping for G1 and G2, and EIP-2537 pairing-precompile wiring.
-library LibBLS {
+///      Verification paths use non-reverting compressed decoding so invalid signature encodings return `false`
+///      uniformly across compressed and uncompressed formats; `decompress*` helpers remain strict and revert.
+///      Failure semantics: a `false` verification result means this call did not verify the proof (including
+///      pairing precompile out-of-gas); it is never proof that a beacon is invalid.
+library LibBLSV2 {
+    error InvalidCompressedG1Signature();
+    error InvalidCompressedG2Signature();
+    error InvalidUncompressedG1Length();
+    error InvalidUncompressedG2Length();
+    error PrecompileFailed(uint8 precompile);
+
+    struct PointG1 {
+        uint128 x_hi;
+        uint256 x_lo;
+        uint128 y_hi;
+        uint256 y_lo;
+    }
+
+    struct PointG2 {
+        uint128 x1_hi;
+        uint256 x1_lo;
+        uint128 x0_hi;
+        uint256 x0_lo;
+        uint128 y1_hi;
+        uint256 y1_lo;
+        uint128 y0_hi;
+        uint256 y0_lo;
+    }
+
     uint256 internal constant COMPRESSED_G1_SIG_LENGTH = 48;
     uint256 internal constant UNCOMPRESSED_G1_SIG_LENGTH = 96;
     uint256 internal constant COMPRESSED_G2_SIG_LENGTH = 96;
@@ -65,124 +119,201 @@ library LibBLS {
         uint256 c0_lo;
     }
 
-    /// @notice Decompresses a compressed BLS12-381 G1 signature into uncompressed form.
-    /// @dev Enforces compression flags, rejects infinity encoding, enforces canonical x < p,
-    ///      and verifies that y^2 == x^3 + 4 (mod p). Reverts for invalid compressed encodings.
-    /// @param compressedSig The 48-byte compressed G1 signature.
-    /// @return The 96-byte uncompressed G1 signature bytes.
-    function decompressG1Signature(bytes memory compressedSig) internal view returns (bytes memory) {
-        return BLS2.g1Marshal(_g1UnmarshalCompressed(compressedSig));
+    /// @notice Unmarshals an uncompressed 96-byte G1 point into split-limb coordinates.
+    function g1Unmarshal(bytes memory m) internal pure returns (PointG1 memory) {
+        if (m.length != UNCOMPRESSED_G1_SIG_LENGTH) revert InvalidUncompressedG1Length();
+        return _g1UnmarshalUnchecked(m);
     }
 
-    /// @notice Decompresses a compressed BLS12-381 G2 signature into uncompressed form.
-    /// @dev Parses compressed bytes into a G2 point, then marshals back to 192-byte encoding.
-    /// @param compressedSig The 96-byte compressed G2 signature.
-    /// @return The 192-byte uncompressed G2 signature bytes.
+    function _g1UnmarshalUnchecked(bytes memory m) private pure returns (PointG1 memory) {
+        uint128 x_hi;
+        uint256 x_lo;
+        uint128 y_hi;
+        uint256 y_lo;
+
+        assembly {
+            x_hi := shr(128, mload(add(m, 0x20)))
+            x_lo := mload(add(m, 0x30))
+            y_hi := shr(128, mload(add(m, 0x50)))
+            y_lo := mload(add(m, 0x60))
+        }
+
+        return PointG1(x_hi, x_lo, y_hi, y_lo);
+    }
+
+    /// @notice Marshals a G1 point into its 96-byte uncompressed representation.
+    function g1Marshal(PointG1 memory point) internal pure returns (bytes memory) {
+        bytes memory m = new bytes(UNCOMPRESSED_G1_SIG_LENGTH);
+        uint256 x_hi = point.x_hi;
+        uint256 x_lo = point.x_lo;
+        uint256 y_hi = point.y_hi;
+        uint256 y_lo = point.y_lo;
+
+        assembly {
+            mstore(add(m, 0x20), shl(128, x_hi))
+            mstore(add(m, 0x30), x_lo)
+            mstore(add(m, 0x50), shl(128, y_hi))
+            mstore(add(m, 0x60), y_lo)
+        }
+
+        return m;
+    }
+
+    /// @notice Unmarshals an uncompressed 192-byte G2 point into split-limb coordinates (x1, x0, y1, y0).
+    function g2Unmarshal(bytes memory m) internal pure returns (PointG2 memory) {
+        if (m.length != UNCOMPRESSED_G2_SIG_LENGTH) revert InvalidUncompressedG2Length();
+        return _g2UnmarshalUnchecked(m);
+    }
+
+    function _g2UnmarshalUnchecked(bytes memory m) private pure returns (PointG2 memory) {
+        uint128 x1_hi;
+        uint256 x1_lo;
+        uint128 x0_hi;
+        uint256 x0_lo;
+        uint128 y1_hi;
+        uint256 y1_lo;
+        uint128 y0_hi;
+        uint256 y0_lo;
+
+        assembly {
+            x1_hi := shr(128, mload(add(m, 0x20)))
+            x1_lo := mload(add(m, 0x30))
+            x0_hi := shr(128, mload(add(m, 0x50)))
+            x0_lo := mload(add(m, 0x60))
+            y1_hi := shr(128, mload(add(m, 0x80)))
+            y1_lo := mload(add(m, 0x90))
+            y0_hi := shr(128, mload(add(m, 0xb0)))
+            y0_lo := mload(add(m, 0xc0))
+        }
+
+        return PointG2(x1_hi, x1_lo, x0_hi, x0_lo, y1_hi, y1_lo, y0_hi, y0_lo);
+    }
+
+    /// @notice Marshals a G2 point into its 192-byte uncompressed representation (x1, x0, y1, y0).
+    function g2Marshal(PointG2 memory point) internal pure returns (bytes memory) {
+        bytes memory m = new bytes(UNCOMPRESSED_G2_SIG_LENGTH);
+        uint256 x1_hi = point.x1_hi;
+        uint256 x1_lo = point.x1_lo;
+        uint256 x0_hi = point.x0_hi;
+        uint256 x0_lo = point.x0_lo;
+        uint256 y1_hi = point.y1_hi;
+        uint256 y1_lo = point.y1_lo;
+        uint256 y0_hi = point.y0_hi;
+        uint256 y0_lo = point.y0_lo;
+
+        assembly {
+            mstore(add(m, 0x20), shl(128, x1_hi))
+            mstore(add(m, 0x30), x1_lo)
+            mstore(add(m, 0x50), shl(128, x0_hi))
+            mstore(add(m, 0x60), x0_lo)
+            mstore(add(m, 0x80), shl(128, y1_hi))
+            mstore(add(m, 0x90), y1_lo)
+            mstore(add(m, 0xb0), shl(128, y0_hi))
+            mstore(add(m, 0xc0), y0_lo)
+        }
+
+        return m;
+    }
+
+    /// @notice Decompresses a compressed BLS12-381 G1 signature into uncompressed 96-byte form.
+    /// @dev Enforces length, compression flags, non-infinity, canonical x < p, and y^2 == x^3 + 4 (mod p).
+    ///      Reverts with `InvalidCompressedG1Signature` on invalid encodings.
+    function decompressG1Signature(bytes memory compressedSig) internal view returns (bytes memory) {
+        return g1Marshal(_g1UnmarshalCompressed(compressedSig));
+    }
+
+    /// @notice Decompresses a compressed BLS12-381 G2 signature into uncompressed 192-byte form.
+    /// @dev Enforces length, compression flags, non-infinity, canonical x1/x0 < p, and curve membership.
+    ///      Reverts with `InvalidCompressedG2Signature` on invalid encodings.
     function decompressG2Signature(bytes memory compressedSig) internal view returns (bytes memory) {
-        return BLS2.g2Marshal(_g2UnmarshalCompressed(compressedSig));
+        return g2Marshal(_g2UnmarshalCompressed(compressedSig));
     }
 
     /// @notice Decodes and verifies a drand quicknet G1 signature against a digest and G2 public key.
     /// @dev Accepts compressed (48-byte) or uncompressed (96-byte) G1 encodings.
-    ///      Rejects infinity, non-canonical, and off-curve uncompressed signatures before calling pairing.
-    ///      Malformed compressed encodings or precompile errors can revert.
-    /// @param signature The G1 signature bytes to verify.
-    /// @param pubkey The drand public key in G2 form.
-    /// @param dst The domain separation tag for hash-to-curve.
-    /// @param digest The 32-byte message digest to verify.
-    /// @return verified True for a valid signature.
-    /// @return signaturePoint The decoded G1 signature point (meaningful when verified is true).
+    ///      Invalid lengths, flags, infinity, non-canonical coordinates, and off-curve points return
+    ///      `(false, zeroPoint)` without reverting for both compressed and uncompressed encodings.
+    ///      Precompile failures in MODEXP/hash-to-curve revert; pairing call failures map to `false`.
     function decodeAndVerifyQuicknetSignature(
         bytes memory signature,
-        BLS2.PointG2 memory pubkey,
+        PointG2 memory pubkey,
         bytes memory dst,
         bytes32 digest
-    ) internal view returns (bool verified, BLS2.PointG1 memory signaturePoint) {
+    ) internal view returns (bool verified, PointG1 memory signaturePoint) {
         if (signature.length == UNCOMPRESSED_G1_SIG_LENGTH) {
-            signaturePoint = BLS2.g1Unmarshal(signature);
-            if (_isG1Infinity(signaturePoint)) return (false, signaturePoint);
-            if (!_isCanonicalAndOnCurveG1(signaturePoint)) return (false, signaturePoint);
+            signaturePoint = _g1UnmarshalUnchecked(signature);
+            if (_isG1Infinity(signaturePoint)) return (false, PointG1(0, 0, 0, 0));
+            if (!_isCanonicalAndOnCurveG1(signaturePoint)) return (false, PointG1(0, 0, 0, 0));
         } else if (signature.length == COMPRESSED_G1_SIG_LENGTH) {
-            signaturePoint = _g1UnmarshalCompressed(signature);
+            bool ok;
+            (ok, signaturePoint) = _tryG1UnmarshalCompressed(signature);
+            if (!ok) return (false, PointG1(0, 0, 0, 0));
         } else {
-            return (false, signaturePoint);
+            return (false, PointG1(0, 0, 0, 0));
         }
 
-        BLS2.PointG1 memory messagePoint = _hashToPointG1(dst, abi.encodePacked(digest));
+        PointG1 memory messagePoint = _hashToPointG1(dst, abi.encodePacked(digest));
         (bool pairingSuccess, bool callSuccess) = _verifySingleG1(signaturePoint, pubkey, messagePoint);
-        return (pairingSuccess && callSuccess, signaturePoint);
+        if (!(pairingSuccess && callSuccess)) return (false, PointG1(0, 0, 0, 0));
+        return (true, signaturePoint);
     }
 
     /// @notice Verifies a drand quicknet signature against a digest and G2 public key.
-    function verifyQuicknetSignature(
-        bytes memory signature,
-        BLS2.PointG2 memory pubkey,
-        bytes memory dst,
-        bytes32 digest
-    ) internal view returns (bool) {
+    function verifyQuicknetSignature(bytes memory signature, PointG2 memory pubkey, bytes memory dst, bytes32 digest)
+        internal
+        view
+        returns (bool)
+    {
         (bool verified,) = decodeAndVerifyQuicknetSignature(signature, pubkey, dst, digest);
         return verified;
     }
 
     /// @notice Decodes and verifies a drand default network G2 signature against a digest and G1 public key.
     /// @dev Accepts compressed (96-byte) or uncompressed (192-byte) G2 encodings.
-    ///      Rejects infinity, non-canonical, and off-curve uncompressed signatures before calling pairing.
+    ///      Invalid lengths, flags, infinity, non-canonical coordinates, and off-curve points return
+    ///      `(false, zeroPoint)` without reverting for both compressed and uncompressed encodings.
     ///      G2 prime-order subgroup membership is enforced by EIP-2537 BLS12_PAIRING_CHECK.
-    ///      Malformed compressed encodings or precompile errors can revert.
-    /// @param signature The G2 signature bytes to verify.
-    /// @param pubkey The drand public key in G1 form.
-    /// @param dst The domain separation tag for hash-to-curve.
-    /// @param digest The 32-byte message digest to verify (already chained-hashed by caller).
-    /// @return verified True for a valid signature.
-    /// @return signaturePoint The decoded G2 signature point (meaningful when verified is true).
     function decodeAndVerifyDefaultSignature(
         bytes memory signature,
-        BLS2.PointG1 memory pubkey,
+        PointG1 memory pubkey,
         bytes memory dst,
         bytes32 digest
-    ) internal view returns (bool verified, BLS2.PointG2 memory signaturePoint) {
+    ) internal view returns (bool verified, PointG2 memory signaturePoint) {
         if (signature.length == UNCOMPRESSED_G2_SIG_LENGTH) {
-            signaturePoint = BLS2.g2Unmarshal(signature);
-            if (_isG2Infinity(signaturePoint)) return (false, signaturePoint);
-            if (!_isCanonicalAndOnCurveG2(signaturePoint)) return (false, signaturePoint);
+            signaturePoint = _g2UnmarshalUnchecked(signature);
+            if (_isG2Infinity(signaturePoint)) return (false, PointG2(0, 0, 0, 0, 0, 0, 0, 0));
+            if (!_isCanonicalAndOnCurveG2(signaturePoint)) return (false, PointG2(0, 0, 0, 0, 0, 0, 0, 0));
         } else if (signature.length == COMPRESSED_G2_SIG_LENGTH) {
-            signaturePoint = _g2UnmarshalCompressed(signature);
+            bool ok;
+            (ok, signaturePoint) = _tryG2UnmarshalCompressed(signature);
+            if (!ok) return (false, PointG2(0, 0, 0, 0, 0, 0, 0, 0));
         } else {
-            return (false, signaturePoint);
+            return (false, PointG2(0, 0, 0, 0, 0, 0, 0, 0));
         }
 
         uint256[8] memory signatureWords = _pointG2ToPairingWords(signaturePoint);
         uint256[8] memory messageWords = _hashToPointG2(dst, abi.encodePacked(digest));
 
         (bool pairingSuccess, bool callSuccess) = _verifySingleG2(signatureWords, pubkey, messageWords);
-        return (pairingSuccess && callSuccess, signaturePoint);
+        if (!(pairingSuccess && callSuccess)) return (false, PointG2(0, 0, 0, 0, 0, 0, 0, 0));
+        return (true, signaturePoint);
     }
 
-    /// @notice Verifies a drand default network signature against a digest and public key.
-    /// @dev Accepts signature bytes in compressed (96) or uncompressed (192) G2 encodings.
-    ///      Malformed compressed encodings or hash-to-curve precompile errors can revert.
-    /// @param signature The signature bytes to verify.
-    /// @param pubkey The drand public key in G1 form.
-    /// @param dst The domain separation tag for hash-to-curve.
-    /// @param digest The 32-byte message digest to verify (already chained-hashed by caller).
-    /// @return True for a valid signature, false when verification fails without reverting.
-    function verifyDefaultSignature(
-        bytes memory signature,
-        BLS2.PointG1 memory pubkey,
-        bytes memory dst,
-        bytes32 digest
-    ) internal view returns (bool) {
+    /// @notice Verifies a drand default network signature against a digest and G1 public key.
+    function verifyDefaultSignature(bytes memory signature, PointG1 memory pubkey, bytes memory dst, bytes32 digest)
+        internal
+        view
+        returns (bool)
+    {
         (bool verified,) = decodeAndVerifyDefaultSignature(signature, pubkey, dst, digest);
         return verified;
     }
 
-    /// @notice Unmarshals a compressed G1 point according to Zcash/IETF BLS12-381 encoding rules.
-    /// @dev Validates compression flags, rejects infinity encoding, enforces canonical x < p,
-    ///      reconstructs y = sqrt(x^3 + 4) mod p with square-root check, and applies sign-bit selection.
-    /// @param m The compressed G1 encoding (must be 48 bytes).
-    /// @return The decoded G1 point with x/y limbs.
-    function _g1UnmarshalCompressed(bytes memory m) internal view returns (BLS2.PointG1 memory) {
-        require(m.length == COMPRESSED_G1_SIG_LENGTH, "Invalid G1 bytes length");
+    /// @notice Non-reverting compressed G1 unmarshaling per Zcash/IETF BLS12-381 rules.
+    /// @dev Returns `(false, zeroPoint)` for wrong length, missing compression flag, infinity flag,
+    ///      non-canonical x >= p, or off-curve x (no square root). MODEXP precompile failure still reverts.
+    function _tryG1UnmarshalCompressed(bytes memory m) internal view returns (bool ok, PointG1 memory point) {
+        if (m.length != COMPRESSED_G1_SIG_LENGTH) return (false, point);
 
         uint128 x_hi;
         uint256 x_lo;
@@ -194,39 +325,40 @@ library LibBLS {
             flags := byte(16, x_hi)
         }
 
-        if (flags & 0x80 == 0) {
-            revert("Invalid G1 point: not compressed");
-        }
-        if (flags & 0x40 != 0) {
-            revert("unsupported: point at infinity");
-        }
+        if (flags & 0x80 == 0) return (false, point);
+        if (flags & 0x40 != 0) return (false, point);
 
         x_hi &= CLEAR_COMPRESSED_FLAGS_MASK;
-        require(_fpLtP(x_hi, x_lo), "Invalid G1 point: non-canonical x");
+        if (!_fpLtP(x_hi, x_lo)) return (false, point);
 
         bool largest = (flags & 0x20) != 0;
 
         (uint128 x3Hi, uint256 x3Lo) = _fpCube(x_hi, x_lo);
         (uint128 rhsHi, uint256 rhsLo) = _fpAddMod(x3Hi, x3Lo, 0, 4);
 
-        (uint128 yHi, uint256 yLo, bool ok) = _fpSqrt(rhsHi, rhsLo);
-        require(ok, "Invalid G1 point: no square root");
+        (uint128 yHi, uint256 yLo, bool hasRoot) = _fpSqrt(rhsHi, rhsLo);
+        if (!hasRoot) return (false, point);
 
         bool isLargest = _fpGt(yHi, yLo, P_MINUS_ONE_DIV_2_HI, P_MINUS_ONE_DIV_2_LO);
         if (isLargest != largest) {
             (yHi, yLo) = _fpNeg(yHi, yLo);
         }
 
-        return BLS2.PointG1(x_hi, x_lo, yHi, yLo);
+        return (true, PointG1(x_hi, x_lo, yHi, yLo));
     }
 
-    /// @notice Unmarshals a compressed G2 point according to drand/EIP-2537-compatible encoding rules.
-    /// @dev Validates compression flags, rejects infinity encoding, enforces canonical field limbs,
-    ///      reconstructs y from curve equation in Fp2, and applies sign-bit lexicographic selection.
-    /// @param m The compressed G2 encoding (must be 96 bytes).
-    /// @return The decoded G2 point with x/y limbs.
-    function _g2UnmarshalCompressed(bytes memory m) internal view returns (BLS2.PointG2 memory) {
-        require(m.length == COMPRESSED_G2_SIG_LENGTH, "Invalid G2 bytes length");
+    /// @notice Strict compressed G1 unmarshaling that reverts on invalid encodings.
+    function _g1UnmarshalCompressed(bytes memory m) internal view returns (PointG1 memory point) {
+        bool ok;
+        (ok, point) = _tryG1UnmarshalCompressed(m);
+        if (!ok) revert InvalidCompressedG1Signature();
+    }
+
+    /// @notice Non-reverting compressed G2 unmarshaling per drand/EIP-2537-compatible rules.
+    /// @dev Returns `(false, zeroPoint)` for wrong length, missing compression flag, infinity flag,
+    ///      non-canonical x1/x0 >= p, or off-curve x (no Fp2 square root). MODEXP failure still reverts.
+    function _tryG2UnmarshalCompressed(bytes memory m) internal view returns (bool ok, PointG2 memory point) {
+        if (m.length != COMPRESSED_G2_SIG_LENGTH) return (false, point);
 
         uint128 x1_hi;
         uint256 x1_lo;
@@ -242,17 +374,11 @@ library LibBLS {
             flags := byte(16, x1_hi)
         }
 
-        if (flags & 0x80 == 0) {
-            revert("Invalid G2 point: not compressed");
-        }
-        if (flags & 0x40 != 0) {
-            revert("unsupported: point at infinity");
-        }
+        if (flags & 0x80 == 0) return (false, point);
+        if (flags & 0x40 != 0) return (false, point);
 
         x1_hi &= CLEAR_COMPRESSED_FLAGS_MASK;
-
-        require(_fpLtP(x1_hi, x1_lo), "Invalid G2 point: non-canonical x1");
-        require(_fpLtP(x0_hi, x0_lo), "Invalid G2 point: non-canonical x0");
+        if (!_fpLtP(x1_hi, x1_lo) || !_fpLtP(x0_hi, x0_lo)) return (false, point);
 
         bool largest = (flags & 0x20) != 0;
 
@@ -260,8 +386,8 @@ library LibBLS {
         Fp2 memory x3 = _fp2Cube(x);
         Fp2 memory rhs = _fp2Add(x3, _fp2Const(0, 4, 0, 4));
 
-        (Fp2 memory y, bool ok) = _fp2Sqrt(rhs);
-        require(ok, "Invalid G2 point: no square root");
+        (Fp2 memory y, bool hasRoot) = _fp2Sqrt(rhs);
+        if (!hasRoot) return (false, point);
 
         bool isLargest = _isLexicographicallyLargest(y.c1_hi, y.c1_lo, y.c0_hi, y.c0_lo);
         if (isLargest != largest) {
@@ -269,11 +395,18 @@ library LibBLS {
             (y.c0_hi, y.c0_lo) = _fpNeg(y.c0_hi, y.c0_lo);
         }
 
-        return BLS2.PointG2(x1_hi, x1_lo, x0_hi, x0_lo, y.c1_hi, y.c1_lo, y.c0_hi, y.c0_lo);
+        return (true, PointG2(x1_hi, x1_lo, x0_hi, x0_lo, y.c1_hi, y.c1_lo, y.c0_hi, y.c0_lo));
+    }
+
+    /// @notice Strict compressed G2 unmarshaling that reverts on invalid encodings.
+    function _g2UnmarshalCompressed(bytes memory m) internal view returns (PointG2 memory point) {
+        bool ok;
+        (ok, point) = _tryG2UnmarshalCompressed(m);
+        if (!ok) revert InvalidCompressedG2Signature();
     }
 
     /// @notice Checks that a non-infinity G1 point has canonical coordinates (< p) and lies on E1: y^2 == x^3 + 4.
-    function _isCanonicalAndOnCurveG1(BLS2.PointG1 memory point) internal view returns (bool) {
+    function _isCanonicalAndOnCurveG1(PointG1 memory point) internal view returns (bool) {
         if (!_fpLtP(point.x_hi, point.x_lo) || !_fpLtP(point.y_hi, point.y_lo)) {
             return false;
         }
@@ -286,7 +419,7 @@ library LibBLS {
     }
 
     /// @notice Checks that a non-infinity G2 point has canonical coordinates (< p) and lies on E2: y^2 == x^3 + 4(1+i).
-    function _isCanonicalAndOnCurveG2(BLS2.PointG2 memory point) internal view returns (bool) {
+    function _isCanonicalAndOnCurveG2(PointG2 memory point) internal view returns (bool) {
         if (
             !_fpLtP(point.x1_hi, point.x1_lo) || !_fpLtP(point.x0_hi, point.x0_lo) || !_fpLtP(point.y1_hi, point.y1_lo)
                 || !_fpLtP(point.y0_hi, point.y0_lo)
@@ -303,11 +436,6 @@ library LibBLS {
     }
 
     /// @notice Computes a square root in Fp2.
-    /// @dev For zero imaginary part, tries real root first and then pure-imaginary root; otherwise
-    ///      dispatches to the generic non-zero-imaginary algorithm.
-    /// @param z The Fp2 element to root.
-    /// @return y A candidate square root when one exists, otherwise zero.
-    /// @return ok True if a valid square root was found.
     function _fp2Sqrt(Fp2 memory z) internal view returns (Fp2 memory y, bool ok) {
         if (_fpIsZero(z.c1_hi, z.c1_lo)) {
             (uint128 y0Hi, uint256 y0Lo, bool hasRoot) = _fpSqrt(z.c0_hi, z.c0_lo);
@@ -327,14 +455,6 @@ library LibBLS {
     }
 
     /// @notice Computes sqrt(a + i*b) in Fp2 for the branch where b != 0.
-    /// @dev Uses norm-based reconstruction: compute t = sqrt(a^2 + b^2), derive y0 from (a ± t)/2,
-    ///      recover y1 = b / (2*y0), then verify by squaring.
-    /// @param bHi High 128 bits of imaginary limb b.
-    /// @param bLo Low 256 bits of imaginary limb b.
-    /// @param aHi High 128 bits of real limb a.
-    /// @param aLo Low 256 bits of real limb a.
-    /// @return y Candidate Fp2 root.
-    /// @return ok True if reconstruction and final square check succeed.
     function _fp2SqrtImaginaryNonZero(uint128 bHi, uint256 bLo, uint128 aHi, uint256 aLo)
         internal
         view
@@ -357,12 +477,6 @@ library LibBLS {
     }
 
     /// @notice Checks whether y^2 equals the target Fp2 value (a + i*b).
-    /// @param y The candidate Fp2 square root.
-    /// @param bHi High 128 bits of target imaginary limb.
-    /// @param bLo Low 256 bits of target imaginary limb.
-    /// @param aHi High 128 bits of target real limb.
-    /// @param aLo Low 256 bits of target real limb.
-    /// @return True if squaring y reproduces the target element.
     function _fp2SquareEquals(Fp2 memory y, uint128 bHi, uint256 bLo, uint128 aHi, uint256 aLo)
         internal
         view
@@ -372,13 +486,6 @@ library LibBLS {
     }
 
     /// @notice Computes sqrt(a^2 + b^2) in Fp, used as intermediate norm term for Fp2 sqrt.
-    /// @param aHi High 128 bits of real limb a.
-    /// @param aLo Low 256 bits of real limb a.
-    /// @param bHi High 128 bits of imaginary limb b.
-    /// @param bLo Low 256 bits of imaginary limb b.
-    /// @return tHi High 128 bits of sqrt(a^2 + b^2) when it exists.
-    /// @return tLo Low 256 bits of sqrt(a^2 + b^2) when it exists.
-    /// @return ok True if the norm has a square root.
     function _fp2NormSqrt(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo)
         internal
         view
@@ -391,12 +498,6 @@ library LibBLS {
     }
 
     /// @notice Recovers imaginary component y1 from b and y0 using y1 = b / (2*y0).
-    /// @param bHi High 128 bits of target imaginary limb b.
-    /// @param bLo Low 256 bits of target imaginary limb b.
-    /// @param y0Hi High 128 bits of already-derived real root component y0.
-    /// @param y0Lo Low 256 bits of already-derived real root component y0.
-    /// @return y1Hi High 128 bits of reconstructed imaginary component.
-    /// @return y1Lo Low 256 bits of reconstructed imaginary component.
     function _fp2RecoverImaginaryPart(uint128 bHi, uint256 bLo, uint128 y0Hi, uint256 y0Lo)
         internal
         view
@@ -408,14 +509,6 @@ library LibBLS {
     }
 
     /// @notice Finds y0 satisfying y0^2 = (a ± t)/2 for Fp2 sqrt reconstruction.
-    /// @dev Tries (a+t)/2 first, then falls back to (a-t)/2.
-    /// @param aHi High 128 bits of real limb a.
-    /// @param aLo Low 256 bits of real limb a.
-    /// @param tHi High 128 bits of sqrt(a^2+b^2) term t.
-    /// @param tLo Low 256 bits of sqrt(a^2+b^2) term t.
-    /// @return y0Hi High 128 bits of selected real component.
-    /// @return y0Lo Low 256 bits of selected real component.
-    /// @return hasY0 True if either candidate produced a square root.
     function _fp2SqrtRealComponent(uint128 aHi, uint256 aLo, uint128 tHi, uint256 tLo)
         internal
         view
@@ -435,12 +528,6 @@ library LibBLS {
     }
 
     /// @notice Checks if an Fp2 element is lexicographically larger than (p-1)/2 under drand sign convention.
-    /// @dev Compares c1 first when non-zero, otherwise compares c0.
-    /// @param c1Hi High 128 bits of imaginary limb c1.
-    /// @param c1Lo Low 256 bits of imaginary limb c1.
-    /// @param c0Hi High 128 bits of real limb c0.
-    /// @param c0Lo Low 256 bits of real limb c0.
-    /// @return True if element is considered the "largest" representative.
     function _isLexicographicallyLargest(uint128 c1Hi, uint256 c1Lo, uint128 c0Hi, uint256 c0Lo)
         internal
         pure
@@ -452,12 +539,9 @@ library LibBLS {
         return _fpGt(c0Hi, c0Lo, P_MINUS_ONE_DIV_2_HI, P_MINUS_ONE_DIV_2_LO);
     }
 
-    /// @notice Computes square root in Fp using exponentiation for p % 4 == 3.
-    /// @param aHi High 128 bits of field element.
-    /// @param aLo Low 256 bits of field element.
-    /// @return rootHi High 128 bits of candidate root.
-    /// @return rootLo Low 256 bits of candidate root.
-    /// @return hasRoot True if root^2 equals input.
+    /// @notice Computes a candidate square root in Fp (`a^((p+1)/4) mod p`) for p % 4 == 3.
+    /// @dev Returns `(0, 0, true)` for zero. For nonzero quadratic residues, returns one reduced (mod `p`)
+    ///      square-root candidate without sign normalization; callers must select the required sign (`y` vs `p - y`).
     function _fpSqrt(uint128 aHi, uint256 aLo) internal view returns (uint128 rootHi, uint256 rootLo, bool hasRoot) {
         if (_fpIsZero(aHi, aLo)) {
             return (0, 0, true);
@@ -469,23 +553,12 @@ library LibBLS {
     }
 
     /// @notice Computes multiplicative inverse in Fp via exponentiation to p-2.
-    /// @param aHi High 128 bits of non-zero field element.
-    /// @param aLo Low 256 bits of non-zero field element.
-    /// @return outHi High 128 bits of inverse.
-    /// @return outLo Low 256 bits of inverse.
     function _fpInv(uint128 aHi, uint256 aLo) internal view returns (uint128 outHi, uint256 outLo) {
         require(!_fpIsZero(aHi, aLo), "inverse of zero");
         return _fpModExp(aHi, aLo, P_MINUS_2_HI, P_MINUS_2_LO);
     }
 
-    /// @notice Multiplies two Fp elements modulo p.
-    /// @dev Uses ((a + b)^2 - a^2 - b^2) / 2 to compute products via fast 1-byte-exponent MODEXP squares.
-    /// @param aHi High 128 bits of multiplicand a.
-    /// @param aLo Low 256 bits of multiplicand a.
-    /// @param bHi High 128 bits of multiplicand b.
-    /// @param bLo Low 256 bits of multiplicand b.
-    /// @return outHi High 128 bits of product modulo p.
-    /// @return outLo Low 256 bits of product modulo p.
+    /// @notice Multiplies two Fp elements modulo p via fast 1-byte-exponent MODEXP squares.
     function _fpMul(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo)
         internal
         view
@@ -501,25 +574,16 @@ library LibBLS {
     }
 
     /// @notice Squares an Fp element modulo p using a 1-byte MODEXP exponent.
-    /// @param aHi High 128 bits of input element.
-    /// @param aLo Low 256 bits of input element.
-    /// @return outHi High 128 bits of squared value modulo p.
-    /// @return outLo Low 256 bits of squared value modulo p.
     function _fpSquare(uint128 aHi, uint256 aLo) internal view returns (uint128 outHi, uint256 outLo) {
         return _fpPowSmall(aHi, aLo, 2);
     }
 
     /// @notice Cubes an Fp element modulo p using a 1-byte MODEXP exponent.
-    /// @param aHi High 128 bits of input element.
-    /// @param aLo Low 256 bits of input element.
-    /// @return outHi High 128 bits of cubed value modulo p.
-    /// @return outLo Low 256 bits of cubed value modulo p.
     function _fpCube(uint128 aHi, uint256 aLo) internal view returns (uint128 outHi, uint256 outLo) {
         return _fpPowSmall(aHi, aLo, 3);
     }
 
     /// @notice Raises an Fp element to a 1-byte exponent modulo p via MODEXP (0x05).
-    /// @dev Uses expLen = 1 to avoid EIP-2565 / EIP-7883 large-exponent gas penalties.
     function _fpPowSmall(uint128 baseHi, uint256 baseLo, uint8 exponent)
         private
         view
@@ -538,7 +602,7 @@ library LibBLS {
             mstore(p, 64)
             p := add(p, 32)
 
-            mstore(p, baseHi)
+            mstore(p, and(baseHi, 0xffffffffffffffffffffffffffffffff))
             p := add(p, 32)
             mstore(p, baseLo)
             p := add(p, 32)
@@ -557,99 +621,53 @@ library LibBLS {
             outLo := mload(add(start, 32))
         }
 
-        require(ok, "modexp failed");
+        if (!ok) revert PrecompileFailed(uint8(MODEXP_ADDRESS));
     }
 
-    /// @notice Computes modular exponentiation in Fp using MODEXP precompile (0x05).
-    /// @dev Packs the 381-bit base and modulus into 48 bytes (and uses a 32-byte or 48-byte exponent)
-    ///      to minimize EIP-2565 / EIP-7883 MODEXP gas costs.
-    /// @param baseHi High 128 bits of base.
-    /// @param baseLo Low 256 bits of base.
-    /// @param expHi High 128 bits of exponent.
-    /// @param expLo Low 256 bits of exponent.
-    /// @return outHi High 128 bits of (base^exp mod p).
-    /// @return outLo Low 256 bits of (base^exp mod p).
+    /// @notice Computes modular exponentiation in Fp using MODEXP precompile (0x05) with 48-byte packed operands.
     function _fpModExp(uint128 baseHi, uint256 baseLo, uint128 expHi, uint256 expLo)
         internal
         view
         returns (uint128 outHi, uint256 outLo)
     {
+        bytes memory buf = new bytes(240);
         bool ok;
 
-        if (expHi == 0) {
-            bytes memory buf = new bytes(224);
-            assembly {
-                let start := add(buf, 32)
-                let p := start
-                mstore(p, 48)
-                p := add(p, 32)
-                mstore(p, 32)
-                p := add(p, 32)
-                mstore(p, 48)
-                p := add(p, 32)
+        assembly {
+            let start := add(buf, 32)
+            let p := start
+            mstore(p, 48)
+            p := add(p, 32)
+            mstore(p, 48)
+            p := add(p, 32)
+            mstore(p, 48)
+            p := add(p, 32)
 
-                mstore(p, shl(128, baseHi))
-                p := add(p, 16)
-                mstore(p, baseLo)
-                p := add(p, 32)
+            mstore(p, shl(128, baseHi))
+            p := add(p, 16)
+            mstore(p, baseLo)
+            p := add(p, 32)
 
-                mstore(p, expLo)
-                p := add(p, 32)
+            mstore(p, shl(128, expHi))
+            p := add(p, 16)
+            mstore(p, expLo)
+            p := add(p, 32)
 
-                mstore(p, shl(128, P_HI))
-                p := add(p, 16)
-                mstore(p, P_LO)
+            mstore(p, shl(128, P_HI))
+            p := add(p, 16)
+            mstore(p, P_LO)
 
-                let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 224, start, 48)
-                ok := and(callOk, eq(returndatasize(), 48))
+            let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 240, start, 48)
+            ok := and(callOk, eq(returndatasize(), 48))
 
-                outHi := shr(128, mload(start))
-                outLo := mload(add(start, 16))
-            }
-        } else {
-            bytes memory buf = new bytes(240);
-            assembly {
-                let start := add(buf, 32)
-                let p := start
-                mstore(p, 48)
-                p := add(p, 32)
-                mstore(p, 48)
-                p := add(p, 32)
-                mstore(p, 48)
-                p := add(p, 32)
-
-                mstore(p, shl(128, baseHi))
-                p := add(p, 16)
-                mstore(p, baseLo)
-                p := add(p, 32)
-
-                mstore(p, shl(128, expHi))
-                p := add(p, 16)
-                mstore(p, expLo)
-                p := add(p, 32)
-
-                mstore(p, shl(128, P_HI))
-                p := add(p, 16)
-                mstore(p, P_LO)
-
-                let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 240, start, 48)
-                ok := and(callOk, eq(returndatasize(), 48))
-
-                outHi := shr(128, mload(start))
-                outLo := mload(add(start, 16))
-            }
+            outHi := shr(128, mload(start))
+            outLo := mload(add(start, 16))
         }
 
-        require(ok, "modexp failed");
+        if (!ok) revert PrecompileFailed(uint8(MODEXP_ADDRESS));
     }
 
     /// @notice Adds two Fp elements modulo p.
-    /// @param aHi High 128 bits of addend a.
-    /// @param aLo Low 256 bits of addend a.
-    /// @param bHi High 128 bits of addend b.
-    /// @param bLo Low 256 bits of addend b.
-    /// @return outHi High 128 bits of sum modulo p.
-    /// @return outLo Low 256 bits of sum modulo p.
     function _fpAddMod(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo)
         internal
         pure
@@ -667,12 +685,6 @@ library LibBLS {
     }
 
     /// @notice Subtracts two Fp elements modulo p.
-    /// @param aHi High 128 bits of minuend a.
-    /// @param aLo Low 256 bits of minuend a.
-    /// @param bHi High 128 bits of subtrahend b.
-    /// @param bLo Low 256 bits of subtrahend b.
-    /// @return outHi High 128 bits of difference modulo p.
-    /// @return outLo Low 256 bits of difference modulo p.
     function _fpSubMod(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo)
         internal
         pure
@@ -687,11 +699,6 @@ library LibBLS {
     }
 
     /// @notice Divides an Fp element by 2 modulo p.
-    /// @dev Adds p first when input is odd, then shifts right.
-    /// @param aHi High 128 bits of input element.
-    /// @param aLo Low 256 bits of input element.
-    /// @return outHi High 128 bits of halved value modulo p.
-    /// @return outLo Low 256 bits of halved value modulo p.
     function _fpDiv2Mod(uint128 aHi, uint256 aLo) internal pure returns (uint128 outHi, uint256 outLo) {
         if (aLo & 1 == 1) {
             (aHi, aLo) = _fpAddRaw(aHi, aLo, P_HI, P_LO);
@@ -702,10 +709,6 @@ library LibBLS {
     }
 
     /// @notice Negates an Fp element modulo p.
-    /// @param aHi High 128 bits of input element.
-    /// @param aLo Low 256 bits of input element.
-    /// @return outHi High 128 bits of additive inverse modulo p.
-    /// @return outLo Low 256 bits of additive inverse modulo p.
     function _fpNeg(uint128 aHi, uint256 aLo) internal pure returns (uint128 outHi, uint256 outLo) {
         if (_fpIsZero(aHi, aLo)) {
             return (0, 0);
@@ -714,12 +717,6 @@ library LibBLS {
     }
 
     /// @notice Adds two split-limb integers without modular reduction.
-    /// @param aHi High 128 bits of addend a.
-    /// @param aLo Low 256 bits of addend a.
-    /// @param bHi High 128 bits of addend b.
-    /// @param bLo Low 256 bits of addend b.
-    /// @return outHi High 128 bits of raw sum.
-    /// @return outLo Low 256 bits of raw sum.
     function _fpAddRaw(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo)
         internal
         pure
@@ -733,12 +730,6 @@ library LibBLS {
     }
 
     /// @notice Subtracts two split-limb integers without modular reduction.
-    /// @param aHi High 128 bits of minuend a.
-    /// @param aLo Low 256 bits of minuend a.
-    /// @param bHi High 128 bits of subtrahend b.
-    /// @param bLo Low 256 bits of subtrahend b.
-    /// @return outHi High 128 bits of raw difference.
-    /// @return outLo Low 256 bits of raw difference.
     function _fpSubRaw(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo)
         internal
         pure
@@ -752,19 +743,11 @@ library LibBLS {
     }
 
     /// @notice Checks whether a split-limb value is strictly less than field modulus p.
-    /// @param aHi High 128 bits of input value.
-    /// @param aLo Low 256 bits of input value.
-    /// @return True if input < p.
     function _fpLtP(uint128 aHi, uint256 aLo) internal pure returns (bool) {
         return _fpLt(aHi, aLo, P_HI, P_LO);
     }
 
     /// @notice Compares two split-limb values for strict less-than.
-    /// @param aHi High 128 bits of a.
-    /// @param aLo Low 256 bits of a.
-    /// @param bHi High 128 bits of b.
-    /// @param bLo Low 256 bits of b.
-    /// @return True if a < b.
     function _fpLt(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo) internal pure returns (bool) {
         if (aHi < bHi) return true;
         if (aHi > bHi) return false;
@@ -772,11 +755,6 @@ library LibBLS {
     }
 
     /// @notice Compares two split-limb values for strict greater-than.
-    /// @param aHi High 128 bits of a.
-    /// @param aLo Low 256 bits of a.
-    /// @param bHi High 128 bits of b.
-    /// @param bLo Low 256 bits of b.
-    /// @return True if a > b.
     function _fpGt(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo) internal pure returns (bool) {
         if (aHi > bHi) return true;
         if (aHi < bHi) return false;
@@ -784,11 +762,6 @@ library LibBLS {
     }
 
     /// @notice Compares two split-limb values for greater-than-or-equal.
-    /// @param aHi High 128 bits of a.
-    /// @param aLo Low 256 bits of a.
-    /// @param bHi High 128 bits of b.
-    /// @param bLo Low 256 bits of b.
-    /// @return True if a >= b.
     function _fpGte(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo) internal pure returns (bool) {
         if (aHi > bHi) return true;
         if (aHi < bHi) return false;
@@ -796,46 +769,16 @@ library LibBLS {
     }
 
     /// @notice Compares two split-limb values for equality.
-    /// @param aHi High 128 bits of a.
-    /// @param aLo Low 256 bits of a.
-    /// @param bHi High 128 bits of b.
-    /// @param bLo Low 256 bits of b.
-    /// @return True if a equals b.
     function _fpEq(uint128 aHi, uint256 aLo, uint128 bHi, uint256 bLo) internal pure returns (bool) {
         return aHi == bHi && aLo == bLo;
     }
 
     /// @notice Checks whether a split-limb value is zero.
-    /// @param aHi High 128 bits of input.
-    /// @param aLo Low 256 bits of input.
-    /// @return True if both limbs are zero.
     function _fpIsZero(uint128 aHi, uint256 aLo) internal pure returns (bool) {
         return aHi == 0 && aLo == 0;
     }
 
-    /// @notice Multiplies two Fp2 elements using Karatsuba multiplication (3 Fp multiplications).
-    /// @param a The first Fp2 multiplicand.
-    /// @param b The second Fp2 multiplicand.
-    /// @return out The product in Fp2.
-    function _fp2Mul(Fp2 memory a, Fp2 memory b) internal view returns (Fp2 memory out) {
-        (uint128 a0b0Hi, uint256 a0b0Lo) = _fpMul(a.c0_hi, a.c0_lo, b.c0_hi, b.c0_lo);
-        (uint128 a1b1Hi, uint256 a1b1Lo) = _fpMul(a.c1_hi, a.c1_lo, b.c1_hi, b.c1_lo);
-        (out.c0_hi, out.c0_lo) = _fpSubMod(a0b0Hi, a0b0Lo, a1b1Hi, a1b1Lo);
-
-        {
-            (uint128 aSumHi, uint256 aSumLo) = _fpAddMod(a.c0_hi, a.c0_lo, a.c1_hi, a.c1_lo);
-            (uint128 bSumHi, uint256 bSumLo) = _fpAddMod(b.c0_hi, b.c0_lo, b.c1_hi, b.c1_lo);
-            (out.c1_hi, out.c1_lo) = _fpMul(aSumHi, aSumLo, bSumHi, bSumLo);
-        }
-
-        (out.c1_hi, out.c1_lo) = _fpSubMod(out.c1_hi, out.c1_lo, a0b0Hi, a0b0Lo);
-        (out.c1_hi, out.c1_lo) = _fpSubMod(out.c1_hi, out.c1_lo, a1b1Hi, a1b1Lo);
-    }
-
     /// @notice Squares an Fp2 element using 3 Fp squares.
-    /// @dev (c0 + i*c1)^2 = (c0^2 - c1^2) + i*((c0 + c1)^2 - c0^2 - c1^2).
-    /// @param a The Fp2 element to square.
-    /// @return out The squared value in Fp2.
     function _fp2Square(Fp2 memory a) internal view returns (Fp2 memory out) {
         (uint128 c0SqHi, uint256 c0SqLo) = _fpSquare(a.c0_hi, a.c0_lo);
         (uint128 c1SqHi, uint256 c1SqLo) = _fpSquare(a.c1_hi, a.c1_lo);
@@ -848,9 +791,6 @@ library LibBLS {
     }
 
     /// @notice Cubes an Fp2 element using 4 short Fp cubes.
-    /// @dev (a + i*b)^3 = (2*a^3 - ((a+b)^3 + (a-b)^3)/2) + i*(((a+b)^3 - (a-b)^3)/2 - 2*b^3).
-    /// @param a The Fp2 element to cube.
-    /// @return out The cubed value in Fp2.
     function _fp2Cube(Fp2 memory a) internal view returns (Fp2 memory out) {
         (uint128 a3Hi, uint256 a3Lo) = _fpCube(a.c0_hi, a.c0_lo);
         (out.c0_hi, out.c0_lo) = _fpAddMod(a3Hi, a3Lo, a3Hi, a3Lo);
@@ -874,9 +814,6 @@ library LibBLS {
     }
 
     /// @notice Adds two Fp2 elements.
-    /// @param a The first Fp2 addend.
-    /// @param b The second Fp2 addend.
-    /// @return out The sum in Fp2.
     function _fp2Add(Fp2 memory a, Fp2 memory b) internal pure returns (Fp2 memory out) {
         (uint128 c1Hi, uint256 c1Lo) = _fpAddMod(a.c1_hi, a.c1_lo, b.c1_hi, b.c1_lo);
         (uint128 c0Hi, uint256 c0Lo) = _fpAddMod(a.c0_hi, a.c0_lo, b.c0_hi, b.c0_lo);
@@ -884,30 +821,17 @@ library LibBLS {
     }
 
     /// @notice Compares two Fp2 elements for equality.
-    /// @param a The first Fp2 element.
-    /// @param b The second Fp2 element.
-    /// @return True if both real and imaginary limbs match.
     function _fp2Eq(Fp2 memory a, Fp2 memory b) internal pure returns (bool) {
         return _fpEq(a.c1_hi, a.c1_lo, b.c1_hi, b.c1_lo) && _fpEq(a.c0_hi, a.c0_lo, b.c0_hi, b.c0_lo);
     }
 
     /// @notice Constructs an Fp2 element from split limbs.
-    /// @param c1Hi High 128 bits of imaginary limb.
-    /// @param c1Lo Low 256 bits of imaginary limb.
-    /// @param c0Hi High 128 bits of real limb.
-    /// @param c0Lo Low 256 bits of real limb.
-    /// @return out The constructed Fp2 element.
     function _fp2Const(uint128 c1Hi, uint256 c1Lo, uint128 c0Hi, uint256 c0Lo) internal pure returns (Fp2 memory out) {
         out = Fp2({c1_hi: c1Hi, c1_lo: c1Lo, c0_hi: c0Hi, c0_lo: c0Lo});
     }
 
     /// @notice Verifies e(sig, -g2) * e(H(m), pk) == 1 using the EIP-2537 pairing precompile.
-    /// @param signature Signature point in G1.
-    /// @param pubkey Public key in G2.
-    /// @param message Hashed message point in G1.
-    /// @return pairingSuccess True if precompile output equals 1.
-    /// @return callSuccess True if the precompile call succeeded and returned 32 bytes.
-    function _verifySingleG1(BLS2.PointG1 memory signature, BLS2.PointG2 memory pubkey, BLS2.PointG1 memory message)
+    function _verifySingleG1(PointG1 memory signature, PointG2 memory pubkey, PointG1 memory message)
         internal
         view
         returns (bool pairingSuccess, bool callSuccess)
@@ -944,17 +868,11 @@ library LibBLS {
             let callOk := staticcall(gas(), BLS12_PAIRING_CHECK, input, 768, out, 0x20)
             callSuccess := and(callOk, eq(returndatasize(), 0x20))
         }
-        return (out[0] != 0, callSuccess);
+        return (out[0] == 1, callSuccess);
     }
 
     /// @notice Verifies e(-g1, sig) * e(pk, H(m)) == 1 using the EIP-2537 pairing precompile.
-    /// @dev Inputs are arranged for EIP-2537 pairing precompile at address 0x0f.
-    /// @param signature Signature point words in pairing input order.
-    /// @param pubkey Public key in G1 form.
-    /// @param message Hashed G2 message point words in pairing input order.
-    /// @return pairingSuccess True if precompile output equals 1.
-    /// @return callSuccess True if the precompile call succeeded and returned 32 bytes.
-    function _verifySingleG2(uint256[8] memory signature, BLS2.PointG1 memory pubkey, uint256[8] memory message)
+    function _verifySingleG2(uint256[8] memory signature, PointG1 memory pubkey, uint256[8] memory message)
         internal
         view
         returns (bool pairingSuccess, bool callSuccess)
@@ -991,14 +909,11 @@ library LibBLS {
             let callOk := staticcall(gas(), BLS12_PAIRING_CHECK, input, 768, out, 0x20)
             callSuccess := and(callOk, eq(returndatasize(), 0x20))
         }
-        return (out[0] != 0, callSuccess);
+        return (out[0] == 1, callSuccess);
     }
 
     /// @notice Hashes a message to a G1 point following RFC 9380 and EIP-2537.
-    /// @param dst Domain separation tag bytes.
-    /// @param message Message bytes to hash.
-    /// @return out The mapped and summed G1 point.
-    function _hashToPointG1(bytes memory dst, bytes memory message) internal view returns (BLS2.PointG1 memory out) {
+    function _hashToPointG1(bytes memory dst, bytes memory message) internal view returns (PointG1 memory out) {
         bytes memory uniformBytes = _expandMsg(dst, message, 128);
         _modPInPlace(uniformBytes, 0);
         _modPInPlace(uniformBytes, 64);
@@ -1010,28 +925,23 @@ library LibBLS {
             let callOk := staticcall(gas(), BLS12_MAP_FP_TO_G1, add(uniformBytes, 32), 64, parts, 128)
             ok := and(callOk, eq(returndatasize(), 128))
         }
-        require(ok, "map_fp_to_g1 p0 failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_MAP_FP_TO_G1));
 
         assembly {
             let callOk :=
                 staticcall(gas(), BLS12_MAP_FP_TO_G1, add(add(uniformBytes, 32), 64), 64, add(parts, 128), 128)
             ok := and(callOk, eq(returndatasize(), 128))
         }
-        require(ok, "map_fp_to_g1 p1 failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_MAP_FP_TO_G1));
 
         assembly {
             let callOk := staticcall(gas(), BLS12_G1ADD, parts, 256, out, 128)
             ok := and(callOk, eq(returndatasize(), 128))
         }
-        require(ok, "g1add failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_G1ADD));
     }
 
     /// @notice Hashes a message to a G2 point following RFC 9380 and EIP-2537.
-    /// @dev Expands message, reduces four Fp limbs mod p, maps twice via BLS12_MAP_FP2_TO_G2,
-    ///      and sums both G2 points via BLS12_G2ADD so verification only requires a 2-pair pairing.
-    /// @param dst Domain separation tag bytes.
-    /// @param message Message bytes to hash (digest bytes from caller).
-    /// @return out Mapped and summed G2 point represented as pairing words.
     function _hashToPointG2(bytes memory dst, bytes memory message) internal view returns (uint256[8] memory out) {
         bytes memory uniformBytes = _expandMsg(dst, message, 256);
 
@@ -1046,26 +956,24 @@ library LibBLS {
             let callOk := staticcall(gas(), BLS12_MAP_FP2_TO_G2, add(uniformBytes, 32), 128, parts, 256)
             ok := and(callOk, eq(returndatasize(), 256))
         }
-        require(ok, "map_fp2_to_g2 p0 failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_MAP_FP2_TO_G2));
 
         assembly {
             let callOk :=
                 staticcall(gas(), BLS12_MAP_FP2_TO_G2, add(add(uniformBytes, 32), 128), 128, add(parts, 256), 256)
             ok := and(callOk, eq(returndatasize(), 256))
         }
-        require(ok, "map_fp2_to_g2 p1 failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_MAP_FP2_TO_G2));
 
         assembly {
             let callOk := staticcall(gas(), BLS12_G2ADD, parts, 512, out, 256)
             ok := and(callOk, eq(returndatasize(), 256))
         }
-        require(ok, "g2add failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_G2ADD));
     }
 
-    /// @notice Converts a G2 point struct into the word ordering required by pairing precompile inputs.
-    /// @param point The G2 point to convert.
-    /// @return out Eight 32-byte words ordered as x0, x1, y0, y1 split into hi/lo limbs.
-    function _pointG2ToPairingWords(BLS2.PointG2 memory point) internal pure returns (uint256[8] memory out) {
+    /// @notice Converts a G2 point struct into the word ordering required by pairing precompile inputs (x0, x1, y0, y1).
+    function _pointG2ToPairingWords(PointG2 memory point) internal pure returns (uint256[8] memory out) {
         out[0] = uint256(point.x0_hi);
         out[1] = point.x0_lo;
         out[2] = uint256(point.x1_hi);
@@ -1077,20 +985,17 @@ library LibBLS {
     }
 
     /// @notice Checks whether a G1 point struct encodes the point at infinity.
-    function _isG1Infinity(BLS2.PointG1 memory point) internal pure returns (bool) {
+    function _isG1Infinity(PointG1 memory point) internal pure returns (bool) {
         return point.x_hi == 0 && point.x_lo == 0 && point.y_hi == 0 && point.y_lo == 0;
     }
 
     /// @notice Checks whether a G2 point struct encodes the point at infinity.
-    function _isG2Infinity(BLS2.PointG2 memory point) internal pure returns (bool) {
+    function _isG2Infinity(PointG2 memory point) internal pure returns (bool) {
         return point.x1_hi == 0 && point.x1_lo == 0 && point.x0_hi == 0 && point.x0_lo == 0 && point.y1_hi == 0
             && point.y1_lo == 0 && point.y0_hi == 0 && point.y0_lo == 0;
     }
 
     /// @notice Reduces a 64-byte limb chunk inside a byte buffer modulo p in-place.
-    /// @dev Builds a MODEXP input for exponent 1 so output is equivalent to value mod p.
-    /// @param input Buffer containing serialized 64-byte field elements.
-    /// @param offset Byte offset where the target 64-byte element starts.
     function _modPInPlace(bytes memory input, uint256 offset) internal view {
         require(offset <= input.length && input.length - offset >= 64, "modp out of bounds");
 
@@ -1120,14 +1025,10 @@ library LibBLS {
             ok := and(callOk, eq(returndatasize(), 64))
         }
 
-        require(ok, "modp failed");
+        if (!ok) revert PrecompileFailed(uint8(MODEXP_ADDRESS));
     }
 
     /// @notice Expands a message into pseudo-random bytes using SHA-256 XMD-style chaining (RFC 9380 Section 5.3.1).
-    /// @param dst Domain separation tag bytes (length 1..255).
-    /// @param message Input message bytes to expand.
-    /// @param nBytes Number of output bytes requested (1..8160).
-    /// @return out Expanded output byte string of length nBytes.
     function _expandMsg(bytes memory dst, bytes memory message, uint16 nBytes) internal pure returns (bytes memory) {
         uint256 domainLen = dst.length;
         require(domainLen > 0, "dst empty");

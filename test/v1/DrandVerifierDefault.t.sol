@@ -1,13 +1,14 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.34;
 
-import {Test} from "../lib/forge-std/src/Test.sol";
-import {JSONParserLib} from "../lib/solady/src/utils/JSONParserLib.sol";
-import {LibString} from "../lib/solady/src/utils/LibString.sol";
+import {Test} from "../../lib/forge-std/src/Test.sol";
+import {JSONParserLib} from "../../lib/solady/src/utils/JSONParserLib.sol";
+import {LibString} from "../../lib/solady/src/utils/LibString.sol";
 
-import {DrandOracleDefault} from "../src/oracles/DrandOracleDefault.sol";
-import {DrandVerifierDefaultLib} from "../src/verifiers/DrandVerifierDefaultLib.sol";
-import {BLS2} from "../lib/bls-solidity/src/libraries/BLS2.sol";
+import {DrandOracleDefault} from "../../src/v1/oracles/DrandOracleDefault.sol";
+import {IDrandOracleDefault} from "../../src/v1/interfaces/IDrandOracleDefault.sol";
+import {DrandVerifierDefaultLib} from "../../src/v1/verifiers/DrandVerifierDefaultLib.sol";
+import {BLS2} from "../../lib/bls-solidity/src/libraries/BLS2.sol";
 
 contract DefaultLinkedConsumer {
     function verifyNormalized(uint64 round, bytes memory previousSig, bytes memory sig)
@@ -155,6 +156,7 @@ contract DrandVerifierDefaultTest is Test {
         string memory expected =
             "https://api.drand.sh/v2/chains/8990e7a9aaed2ffed73dbd7092123d6f289930540d7651336225dc172e51b2ce/rounds/5997160";
         assertEq(verifier.deriveDrandRequest(ROUND_ONE), expected);
+        assertEq(IDrandOracleDefault(address(verifier)).deriveDrandRequest(ROUND_ONE), expected);
     }
 
     function testVerifyAPIAcceptsValidDefaultJsonPayload() public view {
