@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
 import {LibBLSV2} from "../../../src/v2/utils/LibBLSV2.sol";

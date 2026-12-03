@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
 import {LibBLSV2} from "../utils/LibBLSV2.sol";
@@ -6,9 +6,14 @@ import {DrandVerifierDefaultV2} from "./DrandVerifierDefaultV2.sol";
 
 /// @title DrandVerifierDefaultLibV2
 /// @notice Ultra-slim zero-dependency linked facade for drand default network verification (v2).
-/// @dev Exposes only the 4 external verification/decompression entrypoints (`DELEGATECALL`) to keep
-///      deployed library bytecode and ABI minimal. Constants, schedule helpers, and `scopedHash` stay
-///      internal so consumers incur zero external calls and zero linked bytecode overhead.
+/// @dev Exposes only the 4 external verification/decompression entrypoints matching `IDrandVerifierDefaultV2`
+///      to keep deployed library bytecode and ABI minimal. Consumers can link it via `DELEGATECALL` or call a
+///      deployed instance directly via `STATICCALL` through `IDrandVerifierDefaultV2` (note: under `STATICCALL`,
+///      `verifyNormalized`'s `chainScopedHash` is scoped to the library's address, not the caller).
+///      Constants, schedule helpers, and `scopedHash` stay internal so consumers incur zero external calls and
+///      zero linked bytecode overhead.
+///      Failure semantics: a `false` return means this call did not verify the proof — it is NOT proof that the
+///      beacon is invalid. Do not slash, forfeit, or settle against a party on `false` alone.
 library DrandVerifierDefaultLibV2 {
     string internal constant DST = DrandVerifierDefaultV2.DST;
     string internal constant CHAIN_HASH = DrandVerifierDefaultV2.CHAIN_HASH;
@@ -19,45 +24,53 @@ library DrandVerifierDefaultLibV2 {
     uint256 internal constant UNCOMPRESSED_G2_SIG_LENGTH = DrandVerifierDefaultV2.UNCOMPRESSED_G2_SIG_LENGTH;
     bytes32 internal constant DOMAIN_SEPARATOR = DrandVerifierDefaultV2.DOMAIN_SEPARATOR;
 
-    function verify(uint64 round, bytes calldata previousSig, bytes calldata sig) external view returns (bool) {
+    function verify(uint64 round, bytes calldata previousSignature, bytes calldata signature)
+        external
+        view
+        returns (bool verified)
+    {
         if (
-            previousSig.length != COMPRESSED_G2_SIG_LENGTH
-                || (sig.length != COMPRESSED_G2_SIG_LENGTH && sig.length != UNCOMPRESSED_G2_SIG_LENGTH)
+            round < 2 || previousSignature.length != COMPRESSED_G2_SIG_LENGTH
+                || (signature.length != COMPRESSED_G2_SIG_LENGTH && signature.length != UNCOMPRESSED_G2_SIG_LENGTH)
         ) {
             return false;
         }
-        return DrandVerifierDefaultV2.verify(round, previousSig, sig);
+        return DrandVerifierDefaultV2.verify(round, previousSignature, signature);
     }
 
-    function verifyCanonical(uint64 round, bytes calldata previousSig, bytes calldata sig)
+    function verifyCanonical(uint64 round, bytes calldata previousSignature, bytes calldata signature)
         external
         view
-        returns (bool, bytes32, bytes memory)
+        returns (bool verified, bytes32 normalizedRoundHash, bytes memory canonicalSignature)
     {
         if (
-            previousSig.length != COMPRESSED_G2_SIG_LENGTH
-                || (sig.length != COMPRESSED_G2_SIG_LENGTH && sig.length != UNCOMPRESSED_G2_SIG_LENGTH)
+            round < 2 || previousSignature.length != COMPRESSED_G2_SIG_LENGTH
+                || (signature.length != COMPRESSED_G2_SIG_LENGTH && signature.length != UNCOMPRESSED_G2_SIG_LENGTH)
         ) {
             return (false, bytes32(0), bytes(""));
         }
-        return DrandVerifierDefaultV2.verifyCanonical(round, previousSig, sig);
+        return DrandVerifierDefaultV2.verifyCanonical(round, previousSignature, signature);
     }
 
-    function verifyNormalized(uint64 round, bytes calldata previousSig, bytes calldata sig)
+    function verifyNormalized(uint64 round, bytes calldata previousSignature, bytes calldata signature)
         external
         view
-        returns (bool, bytes32, bytes32)
+        returns (bool verified, bytes32 normalizedRoundHash, bytes32 chainScopedHash)
     {
         if (
-            previousSig.length != COMPRESSED_G2_SIG_LENGTH
-                || (sig.length != COMPRESSED_G2_SIG_LENGTH && sig.length != UNCOMPRESSED_G2_SIG_LENGTH)
+            round < 2 || previousSignature.length != COMPRESSED_G2_SIG_LENGTH
+                || (signature.length != COMPRESSED_G2_SIG_LENGTH && signature.length != UNCOMPRESSED_G2_SIG_LENGTH)
         ) {
             return (false, bytes32(0), bytes32(0));
         }
-        return DrandVerifierDefaultV2.verifyNormalized(round, previousSig, sig);
+        return DrandVerifierDefaultV2.verifyNormalized(round, previousSignature, signature);
     }
 
-    function decompressSignature(bytes calldata compressedSig) external view returns (bytes memory) {
+    function decompressSignature(bytes calldata compressedSig)
+        external
+        view
+        returns (bytes memory uncompressedSignature)
+    {
         if (compressedSig.length != COMPRESSED_G2_SIG_LENGTH) revert LibBLSV2.InvalidCompressedG2Signature();
         return DrandVerifierDefaultV2.decompressSignature(compressedSig);
     }

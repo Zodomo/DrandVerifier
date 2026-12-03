@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
 import {LibBLSV2} from "../utils/LibBLSV2.sol";
@@ -93,10 +93,14 @@ library DrandVerifierQuicknetV2 {
         return LibBLSV2.decompressG1Signature(compressedSig);
     }
 
-    /// @notice Verifies a drand quicknet signature for a given round.
-    /// @dev Returns `false` uniformly for invalid lengths, flags, infinity, non-canonical coordinates,
-    ///      off-curve points, or failed pairing verification. Precompile failures in MODEXP/hash-to-curve revert.
+    /// @notice Verifies a drand quicknet signature for a given 1-indexed round.
+    /// @dev Returns `false` uniformly for unsupported rounds (`round == 0`), invalid lengths, flags, infinity,
+    ///      non-canonical coordinates, off-curve points, or failed pairing verification.
+    ///      Failure semantics: `false` means this call did not verify the proof; it is NOT proof that the beacon is
+    ///      invalid. Do not slash, forfeit, or settle against a party on `false` alone.
+    ///      Operational MODEXP/map/add precompile failures revert with `LibBLSV2.PrecompileFailed`.
     function verify(uint64 round, bytes memory sig) internal view returns (bool) {
+        if (round == 0) return false;
         uint256 signatureLength = sig.length;
         if (signatureLength != COMPRESSED_G1_SIG_LENGTH && signatureLength != UNCOMPRESSED_G1_SIG_LENGTH) {
             return false;
@@ -105,8 +109,10 @@ library DrandVerifierQuicknetV2 {
     }
 
     /// @notice Verifies a signature and returns its normalized round hash and canonical 96-byte encoding.
-    /// @dev Decodes the signature once. Invalid signatures or malformed encodings return `(false, 0, "")`.
+    /// @dev Decodes the signature once. Unsupported rounds (`round == 0`), invalid signatures, or malformed
+    ///      encodings return `(false, 0, "")`. `false` means not verified, never proved invalid.
     function verifyCanonical(uint64 round, bytes memory sig) internal view returns (bool, bytes32, bytes memory) {
+        if (round == 0) return (false, bytes32(0), bytes(""));
         uint256 signatureLength = sig.length;
         if (signatureLength != COMPRESSED_G1_SIG_LENGTH && signatureLength != UNCOMPRESSED_G1_SIG_LENGTH) {
             return (false, bytes32(0), bytes(""));

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
 import {LibBLSV2} from "../utils/LibBLSV2.sol";
@@ -91,10 +91,14 @@ library DrandVerifierDefaultV2 {
         return LibBLSV2.decompressG2Signature(compressedSig);
     }
 
-    /// @notice Verifies a drand default network signature for a round and 96-byte compressed previous signature.
-    /// @dev Returns `false` uniformly for invalid lengths, flags, infinity, non-canonical coordinates,
-    ///      off-curve points, or failed pairing verification. Precompile failures in MODEXP/hash-to-curve revert.
+    /// @notice Verifies a drand default network signature for a round (`>= 2`) and 96-byte compressed previous signature.
+    /// @dev Returns `false` uniformly for unsupported rounds (`round < 2`), invalid lengths, flags, infinity,
+    ///      non-canonical coordinates, off-curve points, or failed pairing verification.
+    ///      Failure semantics: `false` means this call did not verify the proof; it is NOT proof that the beacon is
+    ///      invalid. Do not slash, forfeit, or settle against a party on `false` alone.
+    ///      Operational MODEXP/map/add precompile failures revert with `LibBLSV2.PrecompileFailed`.
     function verify(uint64 round, bytes memory previousSig, bytes memory sig) internal view returns (bool) {
+        if (round < 2) return false;
         uint256 signatureLength = sig.length;
         if (
             previousSig.length != COMPRESSED_G2_SIG_LENGTH
@@ -108,12 +112,14 @@ library DrandVerifierDefaultV2 {
     }
 
     /// @notice Verifies a signature and returns its normalized round hash and canonical 192-byte encoding.
-    /// @dev Decodes the signature once. Invalid signatures or malformed encodings return `(false, 0, "")`.
+    /// @dev Decodes the signature once. Unsupported rounds (`round < 2`), invalid signatures, or malformed
+    ///      encodings return `(false, 0, "")`. `false` means not verified, never proved invalid.
     function verifyCanonical(uint64 round, bytes memory previousSig, bytes memory sig)
         internal
         view
         returns (bool, bytes32, bytes memory)
     {
+        if (round < 2) return (false, bytes32(0), bytes(""));
         uint256 signatureLength = sig.length;
         if (
             previousSig.length != COMPRESSED_G2_SIG_LENGTH

@@ -1,11 +1,12 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
 import {LibBLSV2} from "../utils/LibBLSV2.sol";
+import {IDrandVerifierQuicknetV2} from "./IDrandVerifierQuicknetV2.sol";
 
 /// @title IDrandOracleQuicknetV2
 /// @notice Interface for the deployable drand quicknet oracle contract (v2).
-interface IDrandOracleQuicknetV2 {
+interface IDrandOracleQuicknetV2 is IDrandVerifierQuicknetV2 {
     function DST() external pure returns (string memory);
     function CHAIN_HASH() external pure returns (string memory);
     function SCHEME_ID() external pure returns (string memory);
@@ -19,11 +20,10 @@ interface IDrandOracleQuicknetV2 {
 
     function roundMessageHash(uint64 round) external pure returns (bytes32);
     function deriveDrandRequest(uint64 round) external pure returns (string memory);
-    function decompressSignature(bytes calldata compressedSig) external view returns (bytes memory);
 
-    function verify(uint64 round, bytes calldata sig) external view returns (bool);
-    function safeVerify(uint64 round, bytes calldata sig) external view returns (bool);
-    function verifyAPI(string calldata response) external view returns (bool);
-    function verifyNormalized(uint64 round, bytes calldata sig) external view returns (bool, bytes32, bytes32);
-    function verifyCanonical(uint64 round, bytes calldata sig) external view returns (bool, bytes32, bytes memory);
+    function safeVerify(uint64 round, bytes calldata sig) external view returns (bool verified);
+    function verifyAPI(uint64 expectedRound, string calldata response)
+        external
+        view
+        returns (bool verified, bytes32 normalizedRoundHash);
 }

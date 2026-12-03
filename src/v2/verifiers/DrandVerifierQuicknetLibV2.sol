@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
 import {LibBLSV2} from "../utils/LibBLSV2.sol";
@@ -6,9 +6,14 @@ import {DrandVerifierQuicknetV2} from "./DrandVerifierQuicknetV2.sol";
 
 /// @title DrandVerifierQuicknetLibV2
 /// @notice Ultra-slim zero-dependency linked facade for drand quicknet verification (v2).
-/// @dev Exposes only the 4 external verification/decompression entrypoints (`DELEGATECALL`) to keep
-///      deployed library bytecode and ABI minimal. Constants, schedule helpers, and `scopedHash` stay
-///      internal so consumers incur zero external calls and zero linked bytecode overhead.
+/// @dev Exposes only the 4 external verification/decompression entrypoints matching `IDrandVerifierQuicknetV2`
+///      to keep deployed library bytecode and ABI minimal. Consumers can link it via `DELEGATECALL` or call a
+///      deployed instance directly via `STATICCALL` through `IDrandVerifierQuicknetV2` (note: under `STATICCALL`,
+///      `verifyNormalized`'s `chainScopedHash` is scoped to the library's address, not the caller).
+///      Constants, schedule helpers, and `scopedHash` stay internal so consumers incur zero external calls and
+///      zero linked bytecode overhead.
+///      Failure semantics: a `false` return means this call did not verify the proof — it is NOT proof that the
+///      beacon is invalid. Do not slash, forfeit, or settle against a party on `false` alone.
 library DrandVerifierQuicknetLibV2 {
     string internal constant DST = DrandVerifierQuicknetV2.DST;
     string internal constant CHAIN_HASH = DrandVerifierQuicknetV2.CHAIN_HASH;
@@ -19,28 +24,40 @@ library DrandVerifierQuicknetLibV2 {
     uint256 internal constant UNCOMPRESSED_G1_SIG_LENGTH = DrandVerifierQuicknetV2.UNCOMPRESSED_G1_SIG_LENGTH;
     bytes32 internal constant DOMAIN_SEPARATOR = DrandVerifierQuicknetV2.DOMAIN_SEPARATOR;
 
-    function verify(uint64 round, bytes calldata sig) external view returns (bool) {
-        if (sig.length != COMPRESSED_G1_SIG_LENGTH && sig.length != UNCOMPRESSED_G1_SIG_LENGTH) {
+    function verify(uint64 round, bytes calldata sig) external view returns (bool verified) {
+        if (round == 0 || (sig.length != COMPRESSED_G1_SIG_LENGTH && sig.length != UNCOMPRESSED_G1_SIG_LENGTH)) {
             return false;
         }
         return DrandVerifierQuicknetV2.verify(round, sig);
     }
 
-    function verifyCanonical(uint64 round, bytes calldata sig) external view returns (bool, bytes32, bytes memory) {
-        if (sig.length != COMPRESSED_G1_SIG_LENGTH && sig.length != UNCOMPRESSED_G1_SIG_LENGTH) {
+    function verifyCanonical(uint64 round, bytes calldata sig)
+        external
+        view
+        returns (bool verified, bytes32 normalizedRoundHash, bytes memory canonicalSignature)
+    {
+        if (round == 0 || (sig.length != COMPRESSED_G1_SIG_LENGTH && sig.length != UNCOMPRESSED_G1_SIG_LENGTH)) {
             return (false, bytes32(0), bytes(""));
         }
         return DrandVerifierQuicknetV2.verifyCanonical(round, sig);
     }
 
-    function verifyNormalized(uint64 round, bytes calldata sig) external view returns (bool, bytes32, bytes32) {
-        if (sig.length != COMPRESSED_G1_SIG_LENGTH && sig.length != UNCOMPRESSED_G1_SIG_LENGTH) {
+    function verifyNormalized(uint64 round, bytes calldata sig)
+        external
+        view
+        returns (bool verified, bytes32 normalizedRoundHash, bytes32 chainScopedHash)
+    {
+        if (round == 0 || (sig.length != COMPRESSED_G1_SIG_LENGTH && sig.length != UNCOMPRESSED_G1_SIG_LENGTH)) {
             return (false, bytes32(0), bytes32(0));
         }
         return DrandVerifierQuicknetV2.verifyNormalized(round, sig);
     }
 
-    function decompressSignature(bytes calldata compressedSig) external view returns (bytes memory) {
+    function decompressSignature(bytes calldata compressedSig)
+        external
+        view
+        returns (bytes memory uncompressedSignature)
+    {
         if (compressedSig.length != COMPRESSED_G1_SIG_LENGTH) revert LibBLSV2.InvalidCompressedG1Signature();
         return DrandVerifierQuicknetV2.decompressSignature(compressedSig);
     }

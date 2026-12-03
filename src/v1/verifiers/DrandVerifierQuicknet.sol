@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.34;
 
 import {LibBLS} from "../utils/LibBLS.sol";

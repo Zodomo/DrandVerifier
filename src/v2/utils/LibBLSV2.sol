@@ -1,9 +1,10 @@
-// SPDX-License-Identifier: VPL
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.27;
 
 /*
- * PointG1, PointG2, g1Marshal, g1Unmarshal, g2Marshal, and g2Unmarshal are
- * adapted from randa-mu/bls-solidity (BLS2.sol) under the MIT License:
+ * PointG1, PointG2, g1Marshal, g1Unmarshal, g2Marshal, g2Unmarshal, as well as
+ * the G1 hash-to-curve/reduction, RFC 9380 XMD expansion, and G1 pairing-packet
+ * lineage are adapted from randa-mu/bls-solidity (BLS2.sol) under the MIT License:
  *
  * MIT License
  *
@@ -34,11 +35,14 @@ pragma solidity ^0.8.27;
 ///      RFC 9380 hash-to-curve mapping for G1 and G2, and EIP-2537 pairing-precompile wiring.
 ///      Verification paths use non-reverting compressed decoding so invalid signature encodings return `false`
 ///      uniformly across compressed and uncompressed formats; `decompress*` helpers remain strict and revert.
+///      Failure semantics: a `false` verification result means this call did not verify the proof (including
+///      pairing precompile out-of-gas); it is never proof that a beacon is invalid.
 library LibBLSV2 {
     error InvalidCompressedG1Signature();
     error InvalidCompressedG2Signature();
     error InvalidUncompressedG1Length();
     error InvalidUncompressedG2Length();
+    error PrecompileFailed(uint8 precompile);
 
     struct PointG1 {
         uint128 x_hi;
@@ -535,7 +539,9 @@ library LibBLSV2 {
         return _fpGt(c0Hi, c0Lo, P_MINUS_ONE_DIV_2_HI, P_MINUS_ONE_DIV_2_LO);
     }
 
-    /// @notice Computes square root in Fp using exponentiation for p % 4 == 3.
+    /// @notice Computes a candidate square root in Fp (`a^((p+1)/4) mod p`) for p % 4 == 3.
+    /// @dev Returns `(0, 0, true)` for zero. For nonzero quadratic residues, returns one reduced (mod `p`)
+    ///      square-root candidate without sign normalization; callers must select the required sign (`y` vs `p - y`).
     function _fpSqrt(uint128 aHi, uint256 aLo) internal view returns (uint128 rootHi, uint256 rootLo, bool hasRoot) {
         if (_fpIsZero(aHi, aLo)) {
             return (0, 0, true);
@@ -596,7 +602,7 @@ library LibBLSV2 {
             mstore(p, 64)
             p := add(p, 32)
 
-            mstore(p, baseHi)
+            mstore(p, and(baseHi, 0xffffffffffffffffffffffffffffffff))
             p := add(p, 32)
             mstore(p, baseLo)
             p := add(p, 32)
@@ -615,7 +621,7 @@ library LibBLSV2 {
             outLo := mload(add(start, 32))
         }
 
-        require(ok, "modexp failed");
+        if (!ok) revert PrecompileFailed(uint8(MODEXP_ADDRESS));
     }
 
     /// @notice Computes modular exponentiation in Fp using MODEXP precompile (0x05) with 48-byte packed operands.
@@ -624,73 +630,41 @@ library LibBLSV2 {
         view
         returns (uint128 outHi, uint256 outLo)
     {
+        bytes memory buf = new bytes(240);
         bool ok;
 
-        if (expHi == 0) {
-            bytes memory buf = new bytes(224);
-            assembly {
-                let start := add(buf, 32)
-                let p := start
-                mstore(p, 48)
-                p := add(p, 32)
-                mstore(p, 32)
-                p := add(p, 32)
-                mstore(p, 48)
-                p := add(p, 32)
+        assembly {
+            let start := add(buf, 32)
+            let p := start
+            mstore(p, 48)
+            p := add(p, 32)
+            mstore(p, 48)
+            p := add(p, 32)
+            mstore(p, 48)
+            p := add(p, 32)
 
-                mstore(p, shl(128, baseHi))
-                p := add(p, 16)
-                mstore(p, baseLo)
-                p := add(p, 32)
+            mstore(p, shl(128, baseHi))
+            p := add(p, 16)
+            mstore(p, baseLo)
+            p := add(p, 32)
 
-                mstore(p, expLo)
-                p := add(p, 32)
+            mstore(p, shl(128, expHi))
+            p := add(p, 16)
+            mstore(p, expLo)
+            p := add(p, 32)
 
-                mstore(p, shl(128, P_HI))
-                p := add(p, 16)
-                mstore(p, P_LO)
+            mstore(p, shl(128, P_HI))
+            p := add(p, 16)
+            mstore(p, P_LO)
 
-                let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 224, start, 48)
-                ok := and(callOk, eq(returndatasize(), 48))
+            let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 240, start, 48)
+            ok := and(callOk, eq(returndatasize(), 48))
 
-                outHi := shr(128, mload(start))
-                outLo := mload(add(start, 16))
-            }
-        } else {
-            bytes memory buf = new bytes(240);
-            assembly {
-                let start := add(buf, 32)
-                let p := start
-                mstore(p, 48)
-                p := add(p, 32)
-                mstore(p, 48)
-                p := add(p, 32)
-                mstore(p, 48)
-                p := add(p, 32)
-
-                mstore(p, shl(128, baseHi))
-                p := add(p, 16)
-                mstore(p, baseLo)
-                p := add(p, 32)
-
-                mstore(p, shl(128, expHi))
-                p := add(p, 16)
-                mstore(p, expLo)
-                p := add(p, 32)
-
-                mstore(p, shl(128, P_HI))
-                p := add(p, 16)
-                mstore(p, P_LO)
-
-                let callOk := staticcall(gas(), MODEXP_ADDRESS, start, 240, start, 48)
-                ok := and(callOk, eq(returndatasize(), 48))
-
-                outHi := shr(128, mload(start))
-                outLo := mload(add(start, 16))
-            }
+            outHi := shr(128, mload(start))
+            outLo := mload(add(start, 16))
         }
 
-        require(ok, "modexp failed");
+        if (!ok) revert PrecompileFailed(uint8(MODEXP_ADDRESS));
     }
 
     /// @notice Adds two Fp elements modulo p.
@@ -894,7 +868,7 @@ library LibBLSV2 {
             let callOk := staticcall(gas(), BLS12_PAIRING_CHECK, input, 768, out, 0x20)
             callSuccess := and(callOk, eq(returndatasize(), 0x20))
         }
-        return (out[0] != 0, callSuccess);
+        return (out[0] == 1, callSuccess);
     }
 
     /// @notice Verifies e(-g1, sig) * e(pk, H(m)) == 1 using the EIP-2537 pairing precompile.
@@ -935,7 +909,7 @@ library LibBLSV2 {
             let callOk := staticcall(gas(), BLS12_PAIRING_CHECK, input, 768, out, 0x20)
             callSuccess := and(callOk, eq(returndatasize(), 0x20))
         }
-        return (out[0] != 0, callSuccess);
+        return (out[0] == 1, callSuccess);
     }
 
     /// @notice Hashes a message to a G1 point following RFC 9380 and EIP-2537.
@@ -951,20 +925,20 @@ library LibBLSV2 {
             let callOk := staticcall(gas(), BLS12_MAP_FP_TO_G1, add(uniformBytes, 32), 64, parts, 128)
             ok := and(callOk, eq(returndatasize(), 128))
         }
-        require(ok, "map_fp_to_g1 p0 failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_MAP_FP_TO_G1));
 
         assembly {
             let callOk :=
                 staticcall(gas(), BLS12_MAP_FP_TO_G1, add(add(uniformBytes, 32), 64), 64, add(parts, 128), 128)
             ok := and(callOk, eq(returndatasize(), 128))
         }
-        require(ok, "map_fp_to_g1 p1 failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_MAP_FP_TO_G1));
 
         assembly {
             let callOk := staticcall(gas(), BLS12_G1ADD, parts, 256, out, 128)
             ok := and(callOk, eq(returndatasize(), 128))
         }
-        require(ok, "g1add failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_G1ADD));
     }
 
     /// @notice Hashes a message to a G2 point following RFC 9380 and EIP-2537.
@@ -982,20 +956,20 @@ library LibBLSV2 {
             let callOk := staticcall(gas(), BLS12_MAP_FP2_TO_G2, add(uniformBytes, 32), 128, parts, 256)
             ok := and(callOk, eq(returndatasize(), 256))
         }
-        require(ok, "map_fp2_to_g2 p0 failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_MAP_FP2_TO_G2));
 
         assembly {
             let callOk :=
                 staticcall(gas(), BLS12_MAP_FP2_TO_G2, add(add(uniformBytes, 32), 128), 128, add(parts, 256), 256)
             ok := and(callOk, eq(returndatasize(), 256))
         }
-        require(ok, "map_fp2_to_g2 p1 failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_MAP_FP2_TO_G2));
 
         assembly {
             let callOk := staticcall(gas(), BLS12_G2ADD, parts, 512, out, 256)
             ok := and(callOk, eq(returndatasize(), 256))
         }
-        require(ok, "g2add failed");
+        if (!ok) revert PrecompileFailed(uint8(BLS12_G2ADD));
     }
 
     /// @notice Converts a G2 point struct into the word ordering required by pairing precompile inputs (x0, x1, y0, y1).
@@ -1051,7 +1025,7 @@ library LibBLSV2 {
             ok := and(callOk, eq(returndatasize(), 64))
         }
 
-        require(ok, "modp failed");
+        if (!ok) revert PrecompileFailed(uint8(MODEXP_ADDRESS));
     }
 
     /// @notice Expands a message into pseudo-random bytes using SHA-256 XMD-style chaining (RFC 9380 Section 5.3.1).
